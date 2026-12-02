@@ -22,7 +22,8 @@ from roboarchitect.records import EpisodeKey
 from .common import egl_device_index, robosuite_camera_3d, use_libero_defaults
 
 
-_SUITE = re.compile(r"libero_pro_(spatial|object|goal|10)_(lan|object|swap|task)")
+# A suite with no perturbation suffix (e.g. libero_pro_10) is the clean LIBERO suite (libero_10).
+_SUITE = re.compile(r"libero_pro_(spatial|object|goal|10)(?:_(lan|object|swap|task))?")
 _LANGUAGE = re.compile(r"^\s*\(:language\s+(.+?)\s*\)\s*$", re.MULTILINE)
 
 
@@ -30,6 +31,8 @@ def upstream_suite(value: str) -> str:
     match = _SUITE.fullmatch(value)
     if match is None:
         raise StrictSchemaError(f"unsupported LIBERO-Pro suite {value!r}")
+    if match.group(2) is None:
+        return f"libero_{match.group(1)}"
     return f"libero_{match.group(1)}_{match.group(2)}"
 
 
