@@ -67,7 +67,7 @@ def equal_cell_task_macro_success(rows: tuple[BenchmarkOutcome, ...]) -> Score:
         if "::" not in task:
             raise StrictSchemaError("LIBERO-Pro task lacks a cell namespace")
         cell, task_name = task.split("::", 1)
-        if not cell.startswith("libero_pro_") or not task_name:
+        if not cell.startswith(("libero_pro_", "libero_plus_")) or not task_name:
             raise StrictSchemaError("LIBERO-Pro task namespace differs")
         cells.setdefault(cell, []).append(value)
     cell_success = {cell: _mean(values, cell) for cell, values in sorted(cells.items())}
