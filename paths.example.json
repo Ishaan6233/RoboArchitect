@@ -2,6 +2,7 @@
   "python": {
     "harness": "<HARNESS_ENV_PATH>/bin/python",
     "libero_pro": "<LIBERO_PRO_ENV_PATH>/bin/python",
+    "libero_plus": "<LIBERO_PLUS_ENV_PATH>/bin/python",
     "robocerebra": "<ROBOCEREBRA_ENV_PATH>/bin/python",
     "vlabench": "<VLABENCH_ENV_PATH>/bin/python",
     "simpler": "<SIMPLERENV_ENV_PATH>/bin/python",
