@@ -6,7 +6,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from roboarchitect.harness.api import VLARequest
+from roboarchitect.harness.api import ProposalRequest, VLARequest
 from roboarchitect.protocol import (
     ActionChunk,
     ActionSpec,
@@ -172,6 +172,7 @@ class Session:
         self.pending_step: int | None = None
         self.last_request_id: str | None = None
         self.last_response: dict[str, Any] | None = None
+        self.proposal_index = 0
 
 
 class PolicyServer:
@@ -233,6 +234,22 @@ class PolicyServer:
             session.last_request_id = request_id
             session.last_response = response
             return response
+
+    def propose(self, payload: Any, session_id: str, request_id: str) -> Mapping[str, Any]:
+        """Whole plans from this observation, read-only: each draws its own seed
+        (`plan`), and the episode's stream that `act` hands out is untouched."""
+        request = ProposalRequest.from_mapping(payload)
+        if request.session_id != session_id or request.request_id != request_id:
+            raise StrictSchemaError("policy_propose: payload and envelope identity mismatch")
+        with self.lock:
+            session = self.sessions.get(session_id)
+            if session is None:
+                raise StrictSchemaError("policy session must be reset before propose")
+            plans = []
+            for _ in range(request.samples):
+                session.proposal_index += 1
+                plans.append(np.asarray(self.plan(session, request, session.proposal_index), dtype=np.float32))
+        return {"plans": np.ascontiguousarray(np.stack(plans), dtype=np.float32)}
 
     def next_action(self, session: Session, request: VLARequest) -> np.ndarray:
         step = request.observation.step_index

@@ -61,7 +61,7 @@ class RLinfPi05(PolicyServer):
             pytorch_device="cuda:0",
         )
 
-    def infer(self, session, request) -> tuple[np.ndarray, np.ndarray]:
+    def _predict(self, request, seed: int) -> np.ndarray:
         observation = request.observation
         inputs = {
             "observation/image": flipped(observation, "main"),
@@ -69,9 +69,15 @@ class RLinfPi05(PolicyServer):
             "observation/state": libero_state(observation),
             "prompt": request.instruction,
         }
-        seed = deterministic_seed(session.policy_seed, session.call_index)
         noise = np.random.default_rng(seed).standard_normal((MODEL_HORIZON, 32)).astype(np.float32)
         with self.torch.inference_mode():
-            actions = checked(self.policy.infer(inputs, noise=noise)["actions"], (MODEL_HORIZON, 7))
+            return checked(self.policy.infer(inputs, noise=noise)["actions"], (MODEL_HORIZON, 7))
+
+    def infer(self, session, request) -> tuple[np.ndarray, np.ndarray]:
+        actions = self._predict(request, deterministic_seed(session.policy_seed, session.call_index))
         selected = np.ascontiguousarray(np.clip(actions[:EXECUTION_HORIZON], -1.0, 1.0), dtype=np.float32)
         return selected, selected
+
+    def plan(self, session, request, proposal_index: int) -> np.ndarray:
+        actions = self._predict(request, deterministic_seed(session.policy_seed, session.call_index, proposal_index))
+        return np.ascontiguousarray(np.clip(actions, -1.0, 1.0), dtype=np.float32)

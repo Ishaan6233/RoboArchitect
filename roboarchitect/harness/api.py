@@ -629,6 +629,72 @@ class VLARequest:
         )
 
 
+MAX_PROPOSALS = 16
+
+
+@dataclass(frozen=True)
+class ProposalRequest:
+    """Whole plans the policy would follow from this observation; read-only for `tools.vla`'s stream."""
+
+    request_id: str
+    session_id: str
+    observation: Observation
+    instruction: str
+    samples: int = 4
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "request_id", _text(self.request_id, "propose.request_id"))
+        object.__setattr__(self, "session_id", _text(self.session_id, "propose.session_id"))
+        if not isinstance(self.observation, Observation):
+            raise StrictSchemaError("propose.observation: expected an Observation")
+        object.__setattr__(self, "instruction", _text(self.instruction, "propose.instruction"))
+        if type(self.samples) is not int or not 1 <= self.samples <= MAX_PROPOSALS:
+            raise StrictSchemaError(f"propose.samples: expected int in 1..{MAX_PROPOSALS}")
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "session_id": self.session_id,
+            "observation": self.observation.to_mapping(),
+            "instruction": self.instruction,
+            "samples": self.samples,
+        }
+
+    @classmethod
+    def from_mapping(cls, value: Any) -> "ProposalRequest":
+        if not isinstance(value, Mapping) or set(value) != {"request_id", "session_id", "observation", "instruction", "samples"}:
+            raise StrictSchemaError("propose: invalid fields")
+        return cls(
+            request_id=value["request_id"],
+            session_id=value["session_id"],
+            observation=Observation.from_mapping(value["observation"]),
+            instruction=value["instruction"],
+            samples=value["samples"],
+        )
+
+
+@dataclass(frozen=True)
+class ProposalResult:
+    """`plans[k, t]`: sample k's action t steps ahead, in the setup's own action spec."""
+
+    plans: np.ndarray
+
+    def __post_init__(self) -> None:
+        plans = _float_array(self.plans, "propose.plans", (None, None, None))
+        if not all(plans.shape):
+            raise StrictSchemaError("propose.plans: expected nonempty [samples, horizon, dimension]")
+        object.__setattr__(self, "plans", plans)
+
+    @classmethod
+    def from_mapping(cls, value: Any) -> "ProposalResult":
+        if not isinstance(value, Mapping) or set(value) != {"plans"}:
+            raise StrictSchemaError("propose_result: invalid fields")
+        return cls(plans=value["plans"])
+
+    def to_mapping(self) -> dict[str, Any]:
+        return {"plans": self.plans}
+
+
 class Tools(Protocol):
     def has(self, capability: str) -> bool: ...
 
@@ -668,6 +734,8 @@ class Tools(Protocol):
     def grasp(self, request: GraspRequest) -> GraspResult: ...
 
     def vla(self, request: VLARequest) -> ActionChunk: ...
+
+    def vla_propose(self, request: ProposalRequest) -> ProposalResult: ...
 
     def reset_policy(self, session_id: str, payload: Mapping[str, Any]) -> None: ...
 

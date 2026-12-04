@@ -55,7 +55,7 @@ class Pi05(PolicyServer):
         )
         self.prepare = prepare_observation_for_inference
 
-    def infer(self, session, request) -> tuple[np.ndarray, np.ndarray]:
+    def _predict(self, request, seed: int) -> np.ndarray:
         observation = request.observation
         frame = {
             "observation.images.image": flipped(observation, "main"),
@@ -65,11 +65,17 @@ class Pi05(PolicyServer):
         frame = self.preprocess(self.prepare(frame, self.device, task=request.instruction, robot_type=""))
         torch = self.torch
         with torch.random.fork_rng(devices=[self.device.index]):
-            seed = deterministic_seed(session.policy_seed, session.call_index)
             torch.manual_seed(seed)
             torch.cuda.manual_seed(seed)
             with torch.inference_mode():
                 actions = self.model.predict_action_chunk(frame)
-        actions = checked(self.postprocess(actions).squeeze(0).detach().to("cpu").numpy(), (MODEL_HORIZON, 7))
+        return checked(self.postprocess(actions).squeeze(0).detach().to("cpu").numpy(), (MODEL_HORIZON, 7))
+
+    def infer(self, session, request) -> tuple[np.ndarray, np.ndarray]:
+        actions = self._predict(request, deterministic_seed(session.policy_seed, session.call_index))
         selected = np.ascontiguousarray(np.clip(actions[:EXECUTION_HORIZON], -1.0, 1.0), dtype=np.float32)
         return selected, selected
+
+    def plan(self, session, request, proposal_index: int) -> np.ndarray:
+        actions = self._predict(request, deterministic_seed(session.policy_seed, session.call_index, proposal_index))
+        return np.ascontiguousarray(np.clip(actions, -1.0, 1.0), dtype=np.float32)

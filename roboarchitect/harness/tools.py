@@ -21,6 +21,8 @@ from .api import (
     LanguageRequest,
     PointingRequest,
     PointingResult,
+    ProposalRequest,
+    ProposalResult,
     SegmentationRequest,
     SegmentationResult,
     TextResult,
@@ -300,6 +302,11 @@ class Toolbox:
             raise ToolError("vla: response identity mismatch")
         return result
 
+    def vla_propose(self, request: ProposalRequest) -> ProposalResult:
+        if request.request_id != self._request_id or request.session_id != self._session_id:
+            raise ToolError("vla_propose: the request gives a step other than the current one")
+        return self._typed_call("vla", "propose", request.to_mapping(), ProposalResult.from_mapping)
+
     def dispatch_relay(
         self,
         capability: str,
@@ -339,6 +346,8 @@ class Toolbox:
             "grasp": "grasp",
             "vla": "act",
         }
+        if capability == "vla" and operation == "propose":
+            return self.vla_propose(ProposalRequest.from_mapping(payload)).to_mapping()
         if capability not in expected_operations or operation != expected_operations[capability]:
             raise ToolError("relay requested an unsupported capability operation")
         parsers = {
@@ -554,3 +563,8 @@ class RelayedToolbox:
         if result.request_id != request.request_id or result.session_id != request.session_id:
             raise ToolError("vla: response identity mismatch")
         return result
+
+    def vla_propose(self, request: ProposalRequest) -> ProposalResult:
+        if request.request_id != self._request_id or request.session_id != self._session_id:
+            raise ToolError("vla_propose: the request gives a step other than the current one")
+        return self._typed_call("vla", "propose", request, ProposalResult.from_mapping)
