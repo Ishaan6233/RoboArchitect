@@ -22,6 +22,14 @@ REVISION_PROMPT = (
     '\n'
     'Whatever you change must be a general improvement to the robot agent. It has to keep working on tasks and scenes you have never seen, not just the ones in these recordings.\n'
     '\n'
+    '\n'
+    '## The framework the harness keeps\n'
+    'In these recordings the objects sit where the policy was trained to find them, so reaching for the remembered place and reaching for the object the instruction names look the same. On scenes you have not seen -- objects moved or swapped, a look-alike where the named object used to be -- the policy goes to the remembered place and picks up the wrong thing, and re-wording the instruction does not change where it goes. So `harness.py` keeps three parts: the code always finds where the objects really are and moves the arm near the right one, and the policy only does the short grasp or place from there. Improve how each part is done and add whatever else the recordings call for, but do not remove or bypass one:\n'
+    '  (a) Ground: find every object the instruction names, and its destination, in 3D from the cameras and depth alone, never from where the policy goes; find it again before each move.\n'
+    '  (b) Guide, then check: for each object in the instruction\'s order, the harness moves the open hand above it and the policy grasps from there. Its plans are suggestions: sample them with `tools.vla_propose` and roll each forward to where its fingers would close. If every plan closes elsewhere, the hand leaves the named objects, or no grasp comes in time, the harness grasps by script. Once the object is held, the harness carries it above its destination and the policy places it, on the same leash. Things operated in place (a stove to turn on) are the policy\'s.\n'
+    '  (c) Check outcomes and close the loop: after a grasp, that the hand holds the named object; after a release, that it is where the instruction says. A release on the wrong destination is corrected -- the object is grasped and carried again. An object verified at its goal is done.\n'
+    'Every check answers yes, no or unknown, and unknown never acts. Where the setup cannot support a part, the harness falls back to the policy. These failures barely occur in your episodes, so judge a change to these parts by whether it keeps them correct here and by your own simulator tests (`--actions` replays a different hand path), not only by the score.\n'
+    '\n'
     'How much you change is your call -- one line or a rewrite. Write a short note of what you changed and why into `../workspace/CHANGES.md`: what you saw in the recordings, what you concluded, and what you did about it. Finish by saying the same thing in your last message.\n'
     '\n'
     '## The one file that runs, and where everything else goes\n'
@@ -58,6 +66,8 @@ REVISION_PROMPT = (
     "  - `context=` is a tuple of strings sent to the policy service. It is ignored unless the last section says this setup's policy reads it.\n"
     '  - If you want the policy to know something, it has to be in the instruction text or in the observation.\n'
     '\n'
+    "- `tools.vla_propose(ProposalRequest(request_id, session_id, observation, instruction, samples))` -- the policy's whole predicted plans from this observation, `plans[k, t]` being sample k's action t steps ahead in this setup's own action spec. It is read-only: the stream `tools.vla` hands out is not advanced, refreshed or reseeded by it.\n"
+    '\n'
     '- `tools.vision(...)` -- a text model that can see pictures. Describe a scene, compare two views, judge whether something is done.\n'
     '\n'
     '- `tools.language(...)` -- a text model. It cannot see pictures.\n'
@@ -73,15 +83,17 @@ REVISION_PROMPT = (
     "`tools.record(event_type, status, detail, capability, result)` writes a line into this episode's recording. Every model call is recorded for you, answer included, so you do not have to log those yourself -- use `record` for your own decisions: what you concluded, what you chose to do, and why.\n"
     '\n'
     '\n'
-    '## Two ready-made modules you can import\n'
-    'Your harness runs with this project on its import path, so `from roboarchitect...` works. numpy and PIL are available; no simulator package and no PyYAML are, so `benchmarks` and `policies` will not import. Two modules are there for you to use, and both are plain arithmetic with no hidden state.\n'
+    '## Three ready-made modules you can import\n'
+    'Your harness runs with this project on its import path, so `from roboarchitect...` works. numpy and PIL are available; no simulator package and no PyYAML are, so `benchmarks` and `policies` will not import. Three modules are there for you to use, and all are plain arithmetic with no hidden state.\n'
     '\n'
     "- `roboarchitect.harness.geometry` -- turns a pixel into a point in the robot's own coordinates, and back. Call `has_3d(camera)` first: it is False where this setup has no depth. Then `depth_at`, `pixel_to_world`, `world_to_pixel`, `point_cloud`. `pixel_to_world` returns `None` rather than raising when there is no usable depth at that pixel, so check the result. The module already accounts for which way up this setup stores its picture.\n"
     '\n'
     "- `roboarchitect.harness.motion` -- ready-made movement commands you can return instead of a model's answer. `make_controller(spec)` gives you `move_to`, `nudge`, `hold` and `set_gripper`; each returns a float32 array of action numbers for one step, which you wrap in an `ActionChunk` yourself. `make_controller` returns `None` where the action layout is not one it can drive, so check for that; the last section says whether it can drive this setup. On a setup whose action is a change from the current pose these commands leave the wrist rotation alone; on a setup whose action is a target pose they reuse the rotation from the last chunk you passed to `controller.note(chunk)`.\n"
     '\n'
     "These commands are a convenience, not a limit. You may also compute the action numbers yourself and return them, as long as the chunk carries this setup's own spec and its values obey this setup's limits.\n"
-    'Read both modules before using them.\n'
+    "- `roboarchitect.harness.state_checks` -- the checks of the framework above, each answering a `Verdict` of `YES`, `NO` or `UNKNOWN`: `measure` (masks + depth -> an object's state), `MotionGain`, `rollout`, `proposal_check` and `proposals_decision` for proposals; `fingers_on_object`, `DropDetector`, `identity_check` and `hybrid_grasp_check` for grasps; `relation_check` for on/in at the goal; `gripper_mask`. Its thresholds are measured, so change one only with evidence.\n"
+    '\n'
+    'Read all three modules before using them.\n'
     '\n'
     '\n'
     '## If you call the policy, call it on every step\n'
