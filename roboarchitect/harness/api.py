@@ -542,6 +542,8 @@ class GraspRequest:
 
 @dataclass(frozen=True)
 class GraspCandidate:
+    """A grasp: the grip frame at the point between the fingertips (x: the axis the
+    fingers close along, z: the approach), its score and the opening it needs."""
     pose_world: np.ndarray
     score: float
     width_m: float

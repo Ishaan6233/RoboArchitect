@@ -24,6 +24,7 @@ NUM_GRASPS = 200
 TOP_K = 20
 INFERENCE_SEED = 0
 FRANKA_OPEN_WIDTH_M = 0.10537486
+FRANKA_FINGERTIP_DEPTH_M = 0.1034  # GraspGen poses are at the hand base; the fingertip point is this far along z
 
 
 def _verify_transform(transform: np.ndarray) -> None:
@@ -133,6 +134,8 @@ class GraspGen(Backend):
             raise RuntimeError("GraspGen returned out-of-range scores")
         if not np.allclose(poses[:, 3], np.asarray((0.0, 0.0, 0.0, 1.0)), atol=1e-4):
             raise RuntimeError("GraspGen returned invalid homogeneous poses")
+        poses = poses.copy()
+        poses[:, :3, 3] += FRANKA_FINGERTIP_DEPTH_M * poses[:, :3, 2]
         candidates = tuple(
             GraspCandidate(pose, float(score), FRANKA_OPEN_WIDTH_M)
             for pose, score in zip(poses, confidence, strict=True)
