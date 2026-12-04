@@ -15,6 +15,13 @@ tools.vla_propose): MotionGain and rollout turn it into a predicted hand path,
 and the check asks whether the fingers would close at a named object.
 proposals_decision turns several judged proposals into pass / adopt / steer.
 
+Where to close the fingers is plain geometry on the object's measured points:
+closing_line asks whether there is material between the fingertips and room
+for both fingers; material_grasps lists the grasps that pass (a mug's wall, not
+its empty middle); between_fingers looks at live depth just before closing.
+grip_frame measures, once, which way the fingers close and point in the
+reported hand frame, so no robot's hand frame is assumed.
+
 Everything here uses only what a harness observes (RGB-D with calibration, the
 end-effector pose, finger joints) plus the model tools: the gripper is masked
 geometrically (gripper_mask), not by simulator segmentation. Weighing by wrist
@@ -37,7 +44,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from .geometry import point_cloud
+from .geometry import depth_at, point_cloud, world_to_camera, world_to_pixel
 
 YES, NO, UNKNOWN = "yes", "no", "unknown"
 
@@ -481,3 +488,164 @@ def proposals_decision(verdicts) -> tuple[str, int | None]:
     if all(v.no for v in verdicts):
         return "steer", None
     return "pass", None
+
+
+# ------------------------------------------------------------------ grasp geometry
+#
+# Where the fingers can close, from the object's measured points alone: no
+# object categories. A top-down grasp is a centre point, a height and the
+# horizontal axis the fingers close along. It is good when there is material
+# between the fingertips and nothing where the fingers come down.
+
+FINGER_HALF = .01       # half the finger pad's width, across the closing axis
+FIT_MARGIN = .008       # material must stay this far inside each open fingertip
+FINGER_SWEEP = .02      # how far beyond the opening a finger and its travel reach
+GRASP_DEPTH = .03       # fingertips this far below the object's top (at most half its height)
+MATERIAL_MIN = 5        # points between the fingertips that count as material
+BLOCK_MAX = 2           # points where a finger comes down that still count as free
+BETWEEN_MIN = 10        # live depth points between the fingers: something is there
+BETWEEN_MAX_EMPTY = 2   # ... at most this many, with a camera seeing past: nothing is
+SEE_PAST = .015         # a camera's depth this far beyond the gap between the fingers sees through it
+
+
+def footprint_axes(points) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Centre (xy), long axis and short axis (unit xy vectors) of an object's footprint."""
+    xy = np.asarray(points, dtype=float).reshape(-1, 3)[:, :2]
+    centre = (np.quantile(xy, .05, axis=0) + np.quantile(xy, .95, axis=0)) / 2
+    cov = np.cov((xy - centre).T) if len(xy) > 2 else np.eye(2)
+    values, vectors = np.linalg.eigh(cov)
+    return centre, vectors[:, 1], vectors[:, 0]
+
+
+def grasp_height(state: ObjectState) -> float:
+    return float(state.top - min(GRASP_DEPTH, .5 * max(state.top - state.bottom, 0.)))
+
+
+def closing_line(points, centre, axis, z: float, opening: float, *, finger: float = FINGER_HALF) -> Verdict:
+    """Would fingers closing along `axis` (xy) at `centre` (xy), tips at height `z`, close on material?
+
+    YES: there is material between the fingertips (at or above `z`) and none where
+    the fingers come down just outside it. NO: the line between the fingertips is
+    empty (the middle of a mug), or the object is wider than the opening there.
+    """
+    points = np.asarray(points, dtype=float).reshape(-1, 3)
+    a = np.asarray(axis, dtype=float)[:2]
+    a = a / max(np.linalg.norm(a), 1e-9)
+    t = np.array((-a[1], a[0]))
+    rel = points[:, :2] - np.asarray(centre, dtype=float)[:2]
+    s, q = rel @ a, rel @ t
+    inside = opening / 2 - FIT_MARGIN
+    band = np.abs(q) <= finger
+    material = int(np.sum(band & (np.abs(s) <= inside) & (points[:, 2] >= z - .015)))
+    blocked = int(np.sum(band & (np.abs(s) > inside) & (np.abs(s) <= opening / 2 + FINGER_SWEEP)
+                         & (points[:, 2] >= z - .005)))
+    values = {"material_points": material, "blocking_points": blocked}
+    if material < MATERIAL_MIN:
+        return Verdict(NO, "no material between the fingertips", values)
+    if blocked > BLOCK_MAX:
+        return Verdict(NO, "the object is in the way of a finger", values)
+    return Verdict(YES, "material between the fingertips, room for both fingers", values)
+
+
+def material_grasps(state: ObjectState, opening: float, *, angles: int = 6, spacing: float = .015) -> list:
+    """Top-down grasps on `state` that pass closing_line: [(point xyz, axis xy)],
+    best first (centred on the object, closing across its short side first)."""
+    centre, _, short = footprint_axes(state.points)
+    z = grasp_height(state)
+    xs = np.arange(state.low[0], state.high[0] + 1e-9, spacing)
+    ys = np.arange(state.low[1], state.high[1] + 1e-9, spacing)
+    spots = [centre] + [np.array((x, y)) for x in xs for y in ys]
+    base = np.arctan2(short[1], short[0])
+    axes = [np.array((np.cos(base + k * np.pi / angles), np.sin(base + k * np.pi / angles))) for k in range(angles)]
+    found = []
+    for spot in spots:
+        for rank, axis in enumerate(axes):
+            if closing_line(state.points, spot, axis, z, opening).yes:
+                turn = min(rank, angles - rank)           # 0 = across the short side
+                found.append((float(np.linalg.norm(spot - centre)) + .01 * turn, np.r_[spot, z], axis))
+    found.sort(key=lambda item: item[0])
+    return [(point, axis) for _, point, axis in found]
+
+
+def between_fingers(cameras: Mapping[str, Any], grip_pose: np.ndarray, gap: float, floor_z: float) -> Verdict:
+    """Look before closing: is there something between the open fingertips now?
+
+    Counts depth points inside the gap between the fingertips (in the grip frame:
+    fingers open along x, z towards the tips), above the surface the object
+    stands on. YES: enough points. NO: (almost) none, and some camera sees past
+    the gap. UNKNOWN: the gap is hidden from every camera.
+    """
+    T = np.linalg.inv(np.asarray(grip_pose, dtype=float))
+    middle = (np.asarray(grip_pose, dtype=float) @ np.array((0., 0., -.012, 1.)))[:3]
+    count, sees_past = 0, False
+    for camera in cameras.values():
+        world = point_cloud(camera, stride=1)
+        if world is None or not len(world):
+            continue
+        x, y, z = (world @ T[:3, :3].T + T[:3, 3]).T
+        inside = ((np.abs(x) <= gap / 2 - .006) & (np.abs(y) <= .012) & (z >= -.035) & (z <= .012)
+                  & (world[:, 2] > floor_z + .004))
+        count += int(inside.sum())
+        pixel = world_to_pixel(camera, middle)
+        if pixel is not None:
+            measured = depth_at(camera, *pixel, radius=1)
+            local = world_to_camera(camera, middle)
+            if measured is not None and measured > abs(float(local[2])) + SEE_PAST:
+                sees_past = True
+    values = {"points_between": count, "a_camera_sees_past": sees_past}
+    if count >= BETWEEN_MIN:
+        return Verdict(YES, "something is between the fingertips", values)
+    if count <= BETWEEN_MAX_EMPTY and sees_past:
+        return Verdict(NO, "nothing between the fingertips", values)
+    return Verdict(UNKNOWN, "the gap between the fingertips is not seen clearly", values)
+
+
+GRIP_REACH = .15        # depth points this close to the reported hand position belong to the gripper
+GRIP_SNAP_DEG = 35.     # the measured approach snaps to the hand-frame axis this close to it
+CLOSING_SNAP_DEG = 20.  # ... and the closing axis to a hand-frame axis this close, if any
+GRIP_MIN_POINTS = 20    # points on each finger needed to measure the closing axis
+
+
+def grip_frame(points: np.ndarray, hand_rotation: np.ndarray, position: np.ndarray,
+               gap: float) -> tuple[np.ndarray | None, dict]:
+    """Measure the grip frame (x: the fingers' closing axis, z: towards the
+    fingertips) in the reported hand frame, from depth around the open hand.
+
+    The hand body lies behind the fingertips, so the approach is away from the
+    centroid of the points near the hand (snapped to a hand-frame axis). The
+    two fingers stand gap/2 either side of the fingertip point along the
+    closing axis. `points`: world depth points from every camera. Returns (3x3 rotation from the hand frame, values), or None
+    when the fingers are not seen clearly."""
+    R = np.asarray(hand_rotation, dtype=float)
+    p = np.asarray(position, dtype=float)
+    d = np.asarray(points, dtype=float).reshape(-1, 3) - p
+    near = d[np.linalg.norm(d, axis=1) < GRIP_REACH]
+    values = {"points_near_hand": int(len(near)), "gap_m": round(float(gap), 4)}
+    if len(near) < 2 * GRIP_MIN_POINTS or gap < .02:
+        return None, values
+    away = -near.mean(axis=0) @ R                           # in the hand frame
+    axis = int(np.argmax(np.abs(away)))
+    if np.degrees(np.arccos(abs(away[axis]) / np.linalg.norm(away))) > GRIP_SNAP_DEG:
+        return None, {**values, "approach": "unclear"}
+    a_local = np.sign(away[axis]) * np.eye(3)[axis]
+    a = R @ a_local
+    u = R @ np.eye(3)[(axis + 1) % 3]
+    v = np.cross(a, u)
+    tips = near[(near @ a >= -.04) & (near @ a <= .01)]
+    scores = []
+    for angle in np.radians(np.arange(0., 180., 5.)):
+        c = np.cos(angle) * u + np.sin(angle) * v
+        s, w = tips @ c, tips @ np.cross(a, c)
+        sides = [int(((np.abs(s - sign * gap / 2) <= .012) & (np.abs(w) <= .015)).sum()) for sign in (1, -1)]
+        scores.append((min(sides), angle))
+    best, angle = max(scores)
+    across = max(n for n, t in scores if abs(np.cos(t - angle)) < .2)
+    values.update({"finger_points": best, "across": across})
+    if best < GRIP_MIN_POINTS or across > best / 3:
+        return None, values
+    c_local = R.T @ (np.cos(angle) * u + np.sin(angle) * v)
+    square = int(np.argmax(np.abs(c_local)))
+    if np.degrees(np.arccos(min(1., abs(c_local[square])))) <= CLOSING_SNAP_DEG:
+        c_local = np.sign(c_local[square]) * np.eye(3)[square]
+    frame = np.c_[c_local, np.cross(a_local, c_local), a_local]
+    return frame, values

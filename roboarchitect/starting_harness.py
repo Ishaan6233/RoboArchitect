@@ -16,10 +16,12 @@ The framework this harness follows (and every revision must keep):
                    objects, or no grasp comes in time, the harness grasps by
                    script (descend, close, lift);
       transport -- once the grasp check says the object is held, the harness
-                   carries it above its destination;
+                   carries it above its destination; a spot covered from above
+                   (inside a microwave) is entered from the robot's side;
       place     -- the policy places it from there, on the same leash (else the
-                   harness lowers and releases it by script).
-    Things operated in place (a stove to turn on) are left to the policy.
+                   harness puts it down by script, in and out the way it came).
+    Things operated in place (a stove knob, a door): the harness brings the open
+    hand near the part pointed at; the policy operates it.
 (c) Check outcomes, and close the loop. The grasp check (touch + three looks)
     and the goal check (object on/in its destination) run on every grasp and
     release. A placement the goal check calls wrong (right object, wrong
@@ -42,10 +44,13 @@ import numpy as np
 from PIL import Image
 
 from roboarchitect.harness import StepRequest, Tools, VLARequest
-from roboarchitect.harness.api import DetectionRequest, GraspRequest, ProposalRequest, SegmentationRequest, VisionRequest
-from roboarchitect.harness.geometry import has_3d
+from roboarchitect.harness.api import (DetectionRequest, GraspRequest, PointingRequest, ProposalRequest,
+                                       SegmentationRequest, VisionRequest)
+from roboarchitect.harness.geometry import has_3d, pixel_to_world, point_cloud
 from roboarchitect.harness.motion import make_controller
-from roboarchitect.harness.state_checks import (MIN_GRIPPER_RISE, UNKNOWN, YES, DropDetector, MotionGain,
+from roboarchitect.harness.state_checks import (GAIN_MIN_COMMAND, GAIN_WINDOW, MIN_GRIPPER_RISE, UNKNOWN, YES,
+                                                DropDetector, MotionGain, between_fingers, closing_line,
+                                                grasp_height, grip_frame, material_grasps,
                                                 finger_gap, fingers_on_object, gripper_mask, hybrid_grasp_check,
                                                 identity_check, measure, proposal_check, proposals_decision,
                                                 relation_check, rollout)
@@ -54,19 +59,16 @@ from roboarchitect.protocol import ActionChunk
 
 HARNESS_CONFIG = {
     "required_capabilities": ("vla", "vision", "detection", "segmentation"),
-    "optional_capabilities": ("grasp",),
+    "optional_capabilities": ("pointing", "grasp"),
 }
-
-# The reported end-effector rotation is the hand body's; the grip frame (fingers
-# open along x, z towards the fingertips) is that rotated -90 degrees about z.
-GRIP_FROM_EEF = np.array(((0., 1., 0.), (-1., 0., 0.), (0., 0., 1.)))
 
 # --- guidance (b)
 ABOVE = .08             # approach: hover this far above the object's top, then hand back
 PLACE_ABOVE = .06       # transport: hover with the carried object's bottom this far above the destination's top
 TRAVEL_CLEAR = .10      # ... and travel with it at least this far above
 RELEASE_HEIGHT = .02    # scripted place: release with the object's bottom this far above the destination's top
-TALL = .15              # a destination taller than this (a microwave, a cabinet) is not reached from above
+TALL = .15              # a destination taller than this (a microwave, a cabinet): placed at a pointed spot
+FRONT = .10             # a spot covered from above is entered from this far out, on the robot's side
 LEASH = .05             # the policy may take the hand this far outside the named objects' (destination's) footprint
 GRASP_BUDGET = 60       # steps the policy has to close on the object after the approach
 PLACE_BUDGET = 60       # ... and to release over the destination after the transport
@@ -81,11 +83,15 @@ ADOPT_STEPS = 10        # steps of an adopted proposal run before the policy pla
 
 # --- scripted moves
 REACHED = .015          # a scripted move has arrived within this distance
+TURN_REACHED_DEG = 4.   # a scripted wrist turn has arrived within this angle
+TURN_LIMIT = 40         # steps a scripted wrist turn may take
+ADJUST = .04            # look before closing: the one adjustment stays this close to the first grasp
+TRIED_POINT = .015      # a grasp this close to a tried one (and at a similar angle) is not new
+TRIED_ANGLE_DEG = 20.
 MOVE_STEP = .02         # metres per step for scripted moves
 MOVE_LIMIT = 60         # steps a scripted move may take
 CLOSE_STEPS = 15        # steps holding the close command
 LIFT = .10              # lift after a scripted grasp
-HAND_TO_TIPS = .1034    # Panda: hand base to the point between the fingertips, along the approach
 
 # --- outcome checks (c)
 SETTLE_GAP = .0005      # finger gap change per step under which the fingers have stopped
@@ -99,18 +105,9 @@ UPSCALE = 3             # pointing image upscale
 BUFFER = LIFT_WINDOW + SETTLE_LIMIT + LOOK_BACK + 10
 
 
-def _parse_points(text: str, width: int, height: int) -> list:
-    """Molmo2's normalized point protocol -> pixel points (upright image)."""
-    result = []
-    for coordinates in re.finditer(r'<(?:points|tracks).*? coords="([0-9\t:;, .]+)"/?>', text):
-        for frame in re.finditer(r"(?:^|\t|:|,|;)([0-9.]+) ([0-9. ]+)", coordinates.group(1)):
-            if float(frame.group(1)) != 1.0:
-                continue
-            for point in re.finditer(r"([0-9]+) ([0-9]{3,4}) ([0-9]{3,4})", frame.group(2)):
-                x, y = float(point.group(2)) * width / 1000., float(point.group(3)) * height / 1000.
-                if 0 <= x <= width and 0 <= y <= height:
-                    result.append((x, y))
-    return result
+def _wrap_half(angle: float) -> float:
+    """An angle between closing axes, in [-pi/2, pi/2): the two fingers are alike."""
+    return float((angle + np.pi / 2) % np.pi - np.pi / 2)
 
 
 def _bottom_up(camera) -> bool:
@@ -174,12 +171,10 @@ class GroundedPolicy:
         self._camera = None             # the scene camera's name
         self._gain = MotionGain()
         self._objects = []              # [{"object", "destination", "relation", "count"}] to pick and move
-        self._fixtures = []             # names of things operated in place
         self._order = []                # [("object" | "fixture", name)] in the instruction's order
         self._rest = {}                 # noun -> [ObjectState] at the episode start
         self._seen = {}                 # noun -> [ObjectState] where it was last released off its goal
         self._fixture_states = []       # [ObjectState]
-        self._done = []                 # nouns verified at their goal (once per instance)
         self._finished = []             # nouns no longer moved: verified, unverified or given up (once per instance)
         self._placed = {}               # noun -> [hand position at each release that finished an instance]
         self._fixtures_done = []
@@ -196,6 +191,14 @@ class GroundedPolicy:
         self._goal = None               # pending goal looks
         self._prev_closed = False
         self._disabled = None           # reason the framework is off, or None
+        self._parts = {}                # part -> "on" or "off: why"
+        self._opening = 0.              # widest finger gap seen: the gripper's measured opening
+        self._yaw = deque(maxlen=GAIN_WINDOW)   # (wrist-turn command, measured turn) per step
+        self._last_yaw = None
+        self._tried = {}                # noun -> [(grasp point, closing-axis angle)] tried by script
+        self._grip_from_hand = np.eye(3)  # grip frame in the reported hand frame, measured at the start
+        self._home = None               # hand position at the start: the robot's side of the scene
+        self._fixtures_near = []        # fixtures the hand has been brought near
 
     def reset(self, session_id: str) -> None:
         self._clear()
@@ -204,6 +207,7 @@ class GroundedPolicy:
 
     @staticmethod
     def _robot(observation):
+        """The reported hand pose (4x4) and the finger gap."""
         pose = gripper = None
         for item in observation.proprioception.vectors:
             if item.spec.quantity == "end_effector_pose":
@@ -217,7 +221,7 @@ class GroundedPolicy:
         R = np.array(((1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)),
                       (2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)),
                       (2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y))))
-        grip[:3, :3] = R @ GRIP_FROM_EEF
+        grip[:3, :3] = R
         grip[:3, 3] = pose[:3]
         return grip, finger_gap(gripper)
 
@@ -245,15 +249,34 @@ class GroundedPolicy:
                 found.append((state, mask))
         return found
 
-    def _locate(self, tools, view, noun, instruction, phrase=None, with_masks=False):
-        """The pointer points to `noun` (with the task as context); each point's object
-        is the detector candidate whose mask holds it, else the segmenter segments the point."""
+    def _points(self, tools, view, prompt):
+        """The pointing tool's points for `prompt` (upright pixels, most confident
+        first), or None when there is no working pointing tool."""
+        if not self._on("pointing"):
+            return None
         h, w = view.rgb.shape[:2]
-        prompt = phrase or (f"For the robot task: {instruction}. Point to the {noun}. "
-                            f"Use the task context to distinguish it from similar-looking objects.")
         image = np.asarray(Image.fromarray(_upright(view)).resize((w * UPSCALE, h * UPSCALE), Image.LANCZOS))
-        text = tools.vision(VisionRequest(prompt, {"main": image}, max_tokens=256)).text
-        points = _parse_points(text, w, h)[:3]
+        try:
+            result = tools.point(PointingRequest(image, prompt))
+        except Exception as error:
+            self._part_off(tools, "pointing", f"the pointing tool failed ({type(error).__name__}: {str(error)[:160]}); "
+                           "objects are found by the detector alone")
+            return None
+        ranked = sorted(zip(result.confidence, result.points_xy), key=lambda item: -item[0])
+        return [(x / UPSCALE, y / UPSCALE) for _, (x, y) in ranked]
+
+    def _locate(self, tools, view, noun, instruction, phrase=None, with_masks=False):
+        """The pointing tool points to `noun` (with the task as context); each point's object
+        is the detector candidate whose mask holds it, else the segmenter segments the point.
+        Without a pointing tool the detector's best candidates for `noun` are used."""
+        h, w = view.rgb.shape[:2]
+        points = self._points(tools, view, phrase or (f"find the {noun} for the robot task '{instruction}', "
+                                                      f"using the task to tell it apart from similar-looking objects"))
+        if points is None:
+            candidates = self._detect(tools, view, noun)[:3]
+            found = [state for state, _ in candidates]
+            return (found, [], [mask for _, mask in candidates]) if with_masks else (found, [])
+        points = points[:3]
         candidates, found, masks = None, [], []
         for x, y in points:
             rx, ry = int(np.clip(x, 0, w - 1)), _raw_row(view, h, y)
@@ -337,7 +360,7 @@ class GroundedPolicy:
 
     def _ground(self, tools, instruction, snap):
         objects, fixtures, self._order, raw = self._read_instruction(tools, instruction, _upright(snap.view))
-        self._objects, self._fixtures = objects, fixtures
+        self._objects = objects
         for item in objects:
             noun = item["object"]
             self._rest[noun], _ = self._locate(tools, snap.view, noun, instruction)
@@ -348,6 +371,13 @@ class GroundedPolicy:
             "objects": objects, "fixtures": fixtures, "raw": raw[:800],
             "found": {noun: [s.center.round(3).tolist() for s in states] for noun, states in self._rest.items()},
             "fixtures_found": len(self._fixture_states)})
+        if not objects and not fixtures:
+            self._log(tools, "not_found", "the instruction named nothing to move or operate: the policy acts alone",
+                      result={"raw": raw[:800]})
+        missing = [noun for noun, states in self._rest.items() if not states]
+        if missing:
+            self._log(tools, "not_found", f"not found in 3D at the start: {', '.join(missing)} "
+                      "(they are looked for again before each move)", result={"nouns": missing})
 
     def _nouns(self):
         return [item["object"] for item in self._objects]
@@ -381,9 +411,40 @@ class GroundedPolicy:
         item = self._item(noun)
         destination = item["destination"] or "destination"
         head = destination.split(" of ")[0].split()[-1]
-        phrase = f"For the robot task: {instruction}. Point to the {destination} where the {noun} should be put."
+        phrase = f"find the {destination} where the {noun} should be put, for the robot task '{instruction}'"
         found, _ = self._locate(tools, view, head, instruction, phrase=phrase)
         return found[0] if found else None
+
+    def _spot(self, tools, view, prompt, within=None):
+        """The 3D point the pointing tool points to (on `within`'s footprint, if given)."""
+        h, w = view.rgb.shape[:2]
+        for x, y in (self._points(tools, view, prompt) or [])[:3]:
+            rx, ry = int(np.clip(x, 0, w - 1)), _raw_row(view, h, y)
+            point = None if view.robot_mask[ry, rx] else pixel_to_world(view, rx, ry)
+            if point is not None and (within is None or self._over(point, [within])):
+                return point
+        return None
+
+    def _entry(self, snap, spot, hang, clear):
+        """Where the hand comes in to `spot` (carrying something `hang` below it):
+        `clear` above it if nothing is over it; else FRONT out on the robot's side
+        (where the hand started), at the spot's height. Returns (point, from the side)."""
+        above = spot + np.array((0., 0., hang + clear))
+        scene = point_cloud(snap.view, stride=2, mask=~snap.view.robot_mask)
+        scene = scene[np.linalg.norm(scene - snap.hand, axis=1) > .12]     # not what the hand carries
+        covering = (np.linalg.norm(scene[:, :2] - spot[:2], axis=1) < .03) & (scene[:, 2] > spot[2] + .02)
+        if covering.sum() < 3:
+            return above, False
+        out = (self._home - spot)[:2]
+        out = out / max(float(np.linalg.norm(out)), 1e-6)
+        return np.r_[spot[:2] + FRONT * out, spot[2] + hang + RELEASE_HEIGHT], True
+
+    @staticmethod
+    def _path(hand, target, travel, closed):
+        """Script phases: up to `travel`, across, then to `target`."""
+        return [{"kind": "move", "target": np.r_[hand[:2], travel], "closed": closed},
+                {"kind": "move", "target": np.r_[target[:2], travel], "closed": closed},
+                {"kind": "move", "target": np.asarray(target, float), "closed": closed}]
 
     # ------------------------------------------------------------------ logging
 
@@ -391,7 +452,8 @@ class GroundedPolicy:
     def _log(tools, kind, detail, result=None):
         """Record a check or action; a recording problem must never stop the checks."""
         status = {"adopt": "triggered", "steer": "triggered", "approach": "triggered", "transport": "triggered",
-                  "place": "triggered", "correct": "triggered", "error": "optional_error"}.get(kind, "ok")
+                  "place": "triggered", "correct": "triggered", "error": "optional_error",
+                  "not_found": "optional_error", "part_off": "optional_error"}.get(kind, "ok")
         try:
             tools.record("framework_" + kind, status, detail, result=result)
         except Exception as error:
@@ -443,6 +505,46 @@ class GroundedPolicy:
         self._controller, self._camera = controller, name
         return None
 
+    def _grip_frame(self, cameras, hand, gap):
+        clouds = [point_cloud(c, stride=1) for c in cameras.values()]
+        return grip_frame(np.concatenate([c for c in clouds if c is not None] or [np.zeros((0, 3))]),
+                          hand[:3, :3], hand[:3, 3], gap)
+
+    def _report_parts(self, request, tools, hand, gap):
+        """Which parts of the framework run on this setup, and why any does not."""
+        names = tuple(request.action_spec.channel_names)
+        depth = {n: c for n, c in request.observation.cameras.items() if has_3d(c)}
+        frame, measured = self._grip_frame(depth, hand, gap)
+        unseen = "off: the open fingers were not seen clearly at the start, so the grip frame is unknown"
+        if frame is not None:
+            self._grip_from_hand = frame
+        self._parts = {
+            "ground": "on",
+            "pointing": "on" if tools.has("pointing") else "off: no pointing tool; objects are found by the detector alone",
+            "proposals": "on (switched off if the policy cannot propose plans)",
+            "approach, transport and scripted moves": "on",
+            "grip frame": f"on: measured from depth ({measured})" if frame is not None
+                          else f"{unseen} ({measured}); the reported hand frame is used as it is",
+            "wrist turn": unseen if frame is None else "on" if self._turn_channel(names) is not None
+                          else "off: the action has no turn-about-vertical channel; grasps keep the wrist as it is",
+            "grasp model": "on" if tools.has("grasp") else "off: no grasp tool; grasps come from the object's shape",
+            "look before closing": unseen if frame is None else f"on (depth cameras: {', '.join(depth)})",
+            "grasp, goal and correction checks": "on",
+        }
+        self._log(tools, "parts", "parts of the framework that run here", result=dict(self._parts))
+
+    def _on(self, part) -> bool:
+        return self._parts.get(part, "off").startswith("on")
+
+    def _part_off(self, tools, part, why):
+        self._parts[part] = f"off: {why}"
+        self._log(tools, "part_off", f"{part} switched off: {why}; the rest keeps running")
+
+    @staticmethod
+    def _turn_channel(names):
+        """The action channel that turns the hand about the vertical, if any."""
+        return next((i for i, n in enumerate(names) if n.lower() in ("drz", "droll_z", "dyaw", "d_yaw")), None)
+
     def _wrap(self, request, values):
         return ActionChunk(request_id=request.request_id, session_id=request.session_id,
                            start_step=request.observation.step_index, spec=request.action_spec,
@@ -451,7 +553,12 @@ class GroundedPolicy:
     def _step(self, request, tools, chunk):
         observation = request.observation
         step = observation.step_index
-        grip, gap = self._robot(observation)
+        hand, gap = self._robot(observation)
+        if step == 0:
+            self._report_parts(request, tools, hand, gap)
+            self._home = hand[:3, 3].copy()
+        grip = hand.copy()
+        grip[:3, :3] = hand[:3, :3] @ self._grip_from_hand
         snap = Snapshot(step, observation.cameras[self._camera], grip, gap, self._closed(chunk.values[0]))
         self._buffer.append(snap)
         if step == 0:
@@ -467,6 +574,13 @@ class GroundedPolicy:
         executed = chunk.values[0] if values is None else np.asarray(values, np.float32)
 
         self._gain.update(snap.hand, executed)
+        self._opening = max(self._opening, snap.gap)
+        yaw = self._finger_yaw(snap.grip)
+        channel = self._turn_channel(tuple(request.action_spec.channel_names))
+        if channel is not None:
+            if self._last_yaw is not None:
+                self._yaw.append((self._last_yaw[1], _wrap_half(yaw - self._last_yaw[0])))
+            self._last_yaw = (yaw, float(executed[channel]))
         closed_cmd = self._closed(executed)
         self._follow(tools, observation, snap, closed_cmd)
         self._prev_closed = closed_cmd
@@ -487,6 +601,9 @@ class GroundedPolicy:
             return
         kind, name = current
         if kind == "fixture":           # operated in place: the policy's; done at its release (in _follow)
+            if name not in self._fixtures_near:
+                self._fixtures_near.append(name)
+                return self._approach_fixture(tools, request.observation, snap, name)
             self._fixture_since = snap.step if self._fixture_since is None else self._fixture_since
             if snap.step - self._fixture_since >= FIXTURE_LIMIT:
                 self._fixtures_done.append(name)
@@ -504,7 +621,9 @@ class GroundedPolicy:
                 self._target = None
                 return self._approach(tools, request.observation, snap, name)
             return self._scripted_grasp(tools, snap, "the policy's grasp missed")
-        if target["scripted"]:
+        if target["scripted"]:          # the script handed back without closing: the policy has a turn
+            if snap.step - target["since"] > GRASP_BUDGET:
+                self._target = None
             return
         near = [target["state"]] + [s for n in self._remaining() for s in self._rest.get(n, [])]
         if not self._over(snap.hand, near):
@@ -541,18 +660,27 @@ class GroundedPolicy:
             # Already where it goes (the policy put it there unseen): nothing to move.
             dest = self._destination(tools, snap.view, observation.instruction, noun)
             if relation_check(state, dest, item["relation"]).yes:
-                self._done.append(noun)
                 return self._finish(tools, noun, "already at its destination", hand=self._centre(state))
         hover = np.r_[self._centre(state)[:2], state.top + ABOVE]
-        travel = max(snap.hand[2], hover[2])
-        self._script = {"what": "approach", "noun": noun, "steps": 0, "phases": [
-            {"kind": "move", "target": np.r_[snap.hand[:2], travel], "closed": False},
-            {"kind": "move", "target": np.r_[hover[:2], travel], "closed": False},
-            {"kind": "move", "target": hover, "closed": False}]}
+        self._script = {"what": "approach", "noun": noun, "steps": 0,
+                        "phases": self._path(snap.hand, hover, max(snap.hand[2], hover[2]), closed=False)}
         self._target = {"noun": noun, "state": state, "mask": mask, "since": None, "scripted": False, "closed": False}
         self._log(tools, "approach", f"moving the hand above the {noun}; the policy grasps from there",
                   result={"noun": noun, "approach": made + 1, "relocated": bool(found),
                           "hover": np.round(hover, 3).tolist(), "hand": np.round(snap.hand, 3).tolist()})
+
+    def _approach_fixture(self, tools, observation, snap, name):
+        """Move the open hand near the part of `name` to operate; the policy operates it."""
+        spot = self._spot(tools, snap.view, f"find the part of the {name} the robot should touch "
+                                            f"for the robot task '{observation.instruction}'")
+        if spot is None:
+            return self._log(tools, "not_found", f"{name}: the part to operate was not found; the policy operates it")
+        entry, side = self._entry(snap, spot, 0., ABOVE)
+        self._script = {"what": "approach", "noun": name, "steps": 0,
+                        "phases": self._path(snap.hand, entry, max(snap.hand[2], entry[2]), closed=False)}
+        self._log(tools, "approach", f"moving the hand near the {name}{' from the side' if side else ''}; "
+                  "the policy operates it", result={"fixture": name, "spot": np.round(spot, 3).tolist(),
+                                                    "hover": np.round(entry, 3).tolist(), "from_side": side})
 
     def _targets(self):
         return [s for noun in self._remaining() for s in self._rest.get(noun, [])]
@@ -563,9 +691,15 @@ class GroundedPolicy:
         if gain is None:
             return
         observation = request.observation
-        plans = tools.vla_propose(ProposalRequest(request_id=request.request_id, session_id=request.session_id,
-                                                  observation=observation, instruction=observation.instruction,
-                                                  samples=SAMPLES)).plans
+        if not self._on("proposals"):
+            return
+        try:
+            plans = tools.vla_propose(ProposalRequest(request_id=request.request_id, session_id=request.session_id,
+                                                      observation=observation, instruction=observation.instruction,
+                                                      samples=SAMPLES)).plans
+        except Exception as error:
+            return self._part_off(tools, "proposals", f"the policy cannot propose plans ({type(error).__name__}: "
+                                  f"{str(error)[:160]})")
         closed_positive = self._controller.spec.gripper_convention in ("closed_positive", "binary_closed_one")
         targets = [self._target["state"]] + self._targets()
         verdicts = []
@@ -595,21 +729,143 @@ class GroundedPolicy:
         return values
 
     def _scripted_grasp(self, tools, snap, why, summary=None):
-        """The harness grasps the target itself: above it, down, close, lift."""
+        """The harness grasps the target itself: above the chosen grasp, turn the wrist,
+        down, look between the fingers, close, lift. Every scripted attempt on an
+        object uses a grasp (point or angle) not tried on it before."""
         target = self._target
         target["scripted"] = True
         state, noun = target["state"], target["noun"]
-        point, source = self._grasp_point(tools, snap, state, target["mask"])
+        choice = self._next_grasp(tools, snap, state, target["mask"], noun)
+        if choice is None:
+            return self._log(tools, "steer", f"{why}, but every grasp found on the {noun} has been tried: "
+                             "the policy keeps trying")
+        point, angle, source = choice
+        self._tried.setdefault(noun, []).append((point, angle))
         travel = max(snap.hand[2], state.top + ABOVE)
-        self._script = {"what": "scripted grasp", "noun": noun, "steps": 0, "phases": [
-            {"kind": "move", "target": np.r_[snap.hand[:2], travel], "closed": False},
-            {"kind": "move", "target": np.r_[point[:2], travel], "closed": False},
-            {"kind": "move", "target": point, "closed": False, "step_m": MOVE_STEP * .75},
-            {"kind": "hold", "closed": True, "steps": CLOSE_STEPS},
-            {"kind": "move", "target": point + np.array((0., 0., LIFT)), "closed": True}]}
+        self._script = {"what": "scripted grasp", "noun": noun, "steps": 0, "state": state, "adjusted": False,
+                        "phases": self._grasp_phases(snap.hand, travel, point, angle)}
         self._log(tools, "steer", f"{why}: grasping the {noun} by script",
                   result={**(summary or {}), "noun": noun, "grasp_point": np.round(point, 3).tolist(),
-                          "grasp_source": source})
+                          "closing_axis_deg": None if angle is None else round(float(np.degrees(angle)), 1),
+                          "grasp_source": source, "attempt": len(self._tried[noun])})
+
+    @staticmethod
+    def _grasp_phases(hand, travel, point, angle):
+        phases = GroundedPolicy._path(hand, point, travel, closed=False)[:2]
+        if angle is not None:
+            phases.append({"kind": "turn", "angle": angle, "closed": False})
+        return phases + [{"kind": "move", "target": point, "closed": False, "step_m": MOVE_STEP * .75},
+                         {"kind": "look", "closed": False},
+                         {"kind": "hold", "closed": True, "steps": CLOSE_STEPS},
+                         {"kind": "move", "target": point + np.array((0., 0., LIFT)), "closed": True}]
+
+    def _next_grasp(self, tools, snap, state, mask, noun, near=None):
+        """The best grasp on `state` not yet tried: (fingertip point, closing-axis angle or None, source).
+        The grasp model's top-down grasps come first, then grasps from the object's
+        shape (material between the fingertips, room for the fingers). `near`: only
+        grasps within ADJUST of that point."""
+        opening = max(self._opening, snap.gap)
+        turn = self._on("wrist turn")
+        yaw_now = self._finger_yaw(snap.grip)
+        options = []
+        if near is None and mask is not None and self._on("grasp model"):
+            options += self._model_grasps(tools, snap, state, mask, opening)
+        options += [(point, float(np.arctan2(axis[1], axis[0])), "object shape")
+                    for point, axis in material_grasps(state, opening)]
+        centre = np.r_[(state.low + state.high) / 2, grasp_height(state)]
+        options += [(centre, yaw_now, "footprint centre"), (centre, yaw_now + np.pi / 2, "footprint centre")]
+        tried = self._tried.get(noun, [])
+        for point, angle, source in options:
+            if near is not None and np.linalg.norm(point[:2] - near[:2]) > ADJUST:
+                continue
+            if not turn:
+                if abs(_wrap_half(angle - yaw_now)) > np.radians(TRIED_ANGLE_DEG):
+                    continue
+                angle = None
+            if any(np.linalg.norm(point[:2] - p[:2]) < TRIED_POINT and
+                   (a is None or angle is None or abs(_wrap_half(angle - a)) < np.radians(TRIED_ANGLE_DEG))
+                   for p, a in tried):
+                continue
+            return np.asarray(point, float), angle, source
+        return None
+
+    def _model_grasps(self, tools, snap, state, mask, opening):
+        """The grasp model's grasps that come down from above, with their closing axis
+        (a grasp pose is the grip frame at the point between the fingertips)."""
+        view = snap.view
+        try:
+            result = tools.grasp(GraspRequest(rgb=np.ascontiguousarray(view.rgb), depth_m=view.depth_m.astype(np.float32),
+                                              intrinsics=np.asarray(view.intrinsics, np.float32),
+                                              camera_to_world=np.asarray(view.camera_to_world, np.float32),
+                                              optical_convention=view.optical_convention, mask=np.asarray(mask, bool)))
+        except Exception as error:
+            self._part_off(tools, "grasp model", f"the grasp tool failed ({type(error).__name__}: {str(error)[:160]})")
+            return []
+        found = []
+        for candidate in sorted(result.candidates, key=lambda c: -c.score):
+            pose = np.asarray(candidate.pose_world, float)
+            approach, closing = pose[:3, 2], pose[:3, 0]
+            if float(approach @ np.array((0., 0., -1.))) <= .9 or np.linalg.norm(closing[:2]) < .5:
+                continue
+            tips = pose[:3, 3]
+            if float(np.linalg.norm(state.points - tips, axis=1).min()) > .03:
+                continue
+            if closing_line(state.points, tips[:2], closing[:2], tips[2], opening).yes:
+                found.append((tips, float(np.arctan2(closing[1], closing[0])), "grasp model"))
+        return found
+
+    @staticmethod
+    def _finger_yaw(grip) -> float:
+        """The angle (about the vertical) of the axis the fingers close along."""
+        x = np.asarray(grip)[:3, 0]
+        return float(np.arctan2(x[1], x[0]))
+
+    def _yaw_gain(self) -> float:
+        """Radians the hand turns per unit of the turn command: measured in this
+        episode once there is enough turning, else the controller's nominal scale
+        times the measured share of the nominal translation."""
+        pairs = [(c, m) for c, m in self._yaw if abs(c) >= GAIN_MIN_COMMAND]
+        if len(pairs) >= 3:
+            c, m = np.array(pairs).T
+            gain = float(c @ m / (c @ c))
+            if abs(gain) > 1e-3:
+                return gain
+        spec = self._controller.spec
+        channel = self._turn_channel(tuple(spec.channel_names))
+        nominal = float(spec.controller_output_scale[channel]) if spec.controller_output_scale else 1.
+        move = self._gain.gain()
+        share = float(np.mean(move)) / self._controller.metres_per_unit if move is not None else .25
+        return nominal * share
+
+    def _turn(self, observation, error, closed):
+        """One step turning the hand about the vertical by `error` radians (halved: the hand lags)."""
+        c = self._controller
+        values = np.array(c.hold(observation, closed=closed), np.float32)
+        values[self._turn_channel(tuple(c.spec.channel_names))] = np.clip(.5 * error / self._yaw_gain(), -1., 1.)
+        return values
+
+    def _look(self, tools, observation, snap, script):
+        if not self._on("look before closing"):
+            return "close"
+        cameras = {n: c for n, c in observation.cameras.items() if has_3d(c)}
+        verdict = between_fingers(cameras, snap.grip, snap.gap, script["state"].bottom)
+        self._log(tools, "look", f"before closing on the {script['noun']}: {verdict.answer}: {verdict.reason}",
+                  result=verdict.values)
+        if verdict.yes:
+            return "close"
+        if verdict.no and not script["adjusted"]:
+            choice = self._next_grasp(None, snap, script["state"], None, script["noun"], near=snap.hand)
+            if choice is not None:
+                point, angle, source = choice
+                self._tried.setdefault(script["noun"], []).append((point, angle))
+                script["adjusted"] = True
+                lift = max(snap.hand[2], script["state"].top + .03)
+                script["phases"] = self._grasp_phases(snap.hand, lift, point, angle)
+                self._log(tools, "steer", f"nothing between the fingers: moving to another grasp on the "
+                          f"{script['noun']} once", result={"grasp_point": np.round(point, 3).tolist(),
+                                                           "grasp_source": source})
+                return "adjust"
+        return "hand back"
 
     def _guide_place(self, tools, observation, snap):
         """Carrying a named object: take it above its destination; the policy places it."""
@@ -621,69 +877,48 @@ class GroundedPolicy:
             if item["relation"] not in ("in", "on"):
                 return self._log(tools, "transport", f"{noun}: no in/on destination; the policy places it")
             dest = self._destination(tools, snap.view, observation.instruction, noun)
-            if dest is None or dest.top - dest.bottom > TALL:
-                return self._log(tools, "transport", f"{noun}: destination {'not found' if dest is None else 'too tall'}; "
-                                 "the policy places it")
-            carry["dest"] = dest
-            hover = np.r_[self._centre(dest)[:2], dest.top + carry["hang"] + PLACE_ABOVE]
-            travel = max(snap.hand[2], dest.top + carry["hang"] + TRAVEL_CLEAR)
-            self._script = {"what": "transport", "noun": noun, "steps": 0, "phases": [
-                {"kind": "move", "target": np.r_[snap.hand[:2], travel], "closed": True},
-                {"kind": "move", "target": np.r_[hover[:2], travel], "closed": True},
-                {"kind": "move", "target": hover, "closed": True}]}
-            return self._log(tools, "transport", f"carrying the {noun} above the {item['destination']}; "
-                             "the policy places it", result={"noun": noun, "hover": np.round(hover, 3).tolist(),
-                                                             "hang_m": round(carry["hang"], 3)})
+            if dest is None:
+                return self._log(tools, "transport", f"{noun}: destination not found; the policy places it")
+            hang, side = carry["hang"], False
+            if dest.top - dest.bottom <= TALL:
+                spot = np.r_[self._centre(dest)[:2], dest.top]
+                entry = spot + np.array((0., 0., hang + PLACE_ABOVE))
+            else:
+                spot = self._spot(tools, snap.view, f"find the spot on or inside the {item['destination']} where "
+                                  f"the {noun} should be put, for the robot task '{observation.instruction}'", within=dest)
+                if spot is None:
+                    return self._log(tools, "transport", f"{noun}: no spot found on the tall {item['destination']}; "
+                                     "the policy places it")
+                entry, side = self._entry(snap, spot, hang, PLACE_ABOVE)
+            carry.update(dest=dest, entry=entry, side=side, release=spot + np.array((0., 0., hang + RELEASE_HEIGHT)))
+            travel = max(snap.hand[2], dest.top + hang + TRAVEL_CLEAR)
+            self._script = {"what": "transport", "noun": noun, "steps": 0,
+                            "phases": self._path(snap.hand, entry, travel, closed=True)}
+            return self._log(tools, "transport", f"carrying the {noun} to the {item['destination']}"
+                             f"{' from the side' if side else ''}; the policy places it",
+                             result={"noun": noun, "hover": np.round(entry, 3).tolist(), "from_side": side,
+                                     "hang_m": round(hang, 3)})
         dest = carry["dest"]
         if dest is None or carry["scripted"]:
             return
         if carry["since"] is None:
             carry["since"] = snap.step
-        away = not self._over(snap.hand, [dest])
+        away = not self._over(snap.hand, [dest]) and np.linalg.norm(snap.hand - carry["entry"]) > LEASH
         if not away and snap.step - carry["since"] <= PLACE_BUDGET:
             return
         carry["scripted"] = True
-        release = np.r_[self._centre(dest)[:2], dest.top + carry["hang"] + RELEASE_HEIGHT]
-        self._script = {"what": "scripted place", "noun": noun, "steps": 0, "phases": [
-            {"kind": "move", "target": np.r_[snap.hand[:2], max(snap.hand[2], release[2] + PLACE_ABOVE)], "closed": True},
-            {"kind": "move", "target": np.r_[release[:2], max(snap.hand[2], release[2] + PLACE_ABOVE)], "closed": True},
+        entry, release = carry["entry"], carry["release"]
+        # In and out the way the transport came: from the side straight, from above down and up.
+        come = ([{"kind": "move", "target": entry, "closed": True}] if carry["side"]
+                else self._path(snap.hand, entry, max(snap.hand[2], entry[2]), closed=True)[:2])
+        leave = entry if carry["side"] else release + np.array((0., 0., LIFT))
+        self._script = {"what": "scripted place", "noun": noun, "steps": 0, "phases": come + [
             {"kind": "move", "target": release, "closed": True, "step_m": MOVE_STEP * .75},
             {"kind": "hold", "closed": False, "steps": CLOSE_STEPS},
-            {"kind": "move", "target": release + np.array((0., 0., LIFT)), "closed": False}]}
+            {"kind": "move", "target": leave, "closed": False}]}
         why = "the hand left the destination" if away else f"no release within {PLACE_BUDGET} steps"
         self._log(tools, "place", f"{why}: placing the {noun} by script",
                   result={"noun": noun, "release": np.round(release, 3).tolist()})
-
-    def _grasp_point(self, tools, snap, state, mask):
-        """Where the hand closes: the grasp model's best top-down grasp, else the
-        footprint centre at mid height (the reported hand position is the grip point)."""
-        if mask is not None and tools.has("grasp"):
-            view = snap.view
-            try:
-                result = tools.grasp(GraspRequest(rgb=np.ascontiguousarray(view.rgb), depth_m=view.depth_m.astype(np.float32),
-                                                  intrinsics=np.asarray(view.intrinsics, np.float32),
-                                                  camera_to_world=np.asarray(view.camera_to_world, np.float32),
-                                                  optical_convention=view.optical_convention, mask=np.asarray(mask, bool)))
-                # The steering commands keep the wrist as it is, so only grasps that
-                # approach from above (along the hand's current fingertip direction) apply.
-                # A grasp pose's origin is the hand base; the reported hand position is
-                # the point between the fingertips, HAND_TO_TIPS further along the approach.
-                down = snap.grip[:3, 2]
-                usable = []
-                for candidate in result.candidates:
-                    approach = np.asarray(candidate.pose_world[:3, 2], float)
-                    if float(approach @ down) <= .9:
-                        continue
-                    tips = np.asarray(candidate.pose_world[:3, 3], float) + HAND_TO_TIPS * approach
-                    if float(np.linalg.norm(state.points - tips, axis=1).min()) <= .03:
-                        usable.append((candidate.score, tips))
-                if usable:
-                    return max(usable, key=lambda item: item[0])[1], "grasp model"
-            except Exception as error:
-                self._log(tools, "error", f"grasp model: {type(error).__name__}: {error}")
-        centre = np.r_[(state.low + state.high) / 2, state.center[2]]
-        centre[2] = max(centre[2], state.bottom + .02)
-        return centre, "footprint centre"
 
     def _script_step(self, tools, observation, snap):
         script = self._script
@@ -698,6 +933,22 @@ class GroundedPolicy:
                     return self._move(observation, snap.hand, phase["target"], closed, phase.get("step_m", MOVE_STEP))
             elif phase["kind"] == "hold" and script["steps"] <= phase["steps"]:
                 return c.hold(observation, closed=closed)
+            elif phase["kind"] == "turn":
+                error = _wrap_half(phase["angle"] - self._finger_yaw(snap.grip))
+                if abs(error) > np.radians(TURN_REACHED_DEG) and script["steps"] <= TURN_LIMIT:
+                    return self._turn(observation, error, closed)
+            elif phase["kind"] == "look":
+                script["phases"].pop(0)
+                script["steps"] = 0
+                outcome = self._look(tools, observation, snap, script)
+                if outcome == "hand back":
+                    # Look before closing could not confirm the object is between the
+                    # fingers: the policy grasps from here instead.
+                    script["phases"] = []
+                    script["what"] += " (not closed: nothing confirmed between the fingers)"
+                    if self._target is not None:
+                        self._target["since"] = None
+                continue
             script["phases"].pop(0)
             script["steps"] = 0
         self._log(tools, "handback", f"{script['what']} of the {script['noun']} done: the policy plans again")
@@ -845,7 +1096,6 @@ class GroundedPolicy:
         self._goal = None
         self._log(tools, "goal_check", f"{noun}: {answer}")
         if answer == YES:
-            self._done.append(noun)
             self._finish(tools, noun, "verified at its destination", hand=goal["hand"])
         elif answer == UNKNOWN:
             self._finish(tools, noun, "released; placement not verified", hand=goal["hand"])
