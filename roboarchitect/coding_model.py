@@ -14,14 +14,41 @@ MAX_HOURS_PER_REVISION = 6
 
 class CodingModel:
     def __init__(self, model: str) -> None:
-        executable = shutil.which("claude")
+        command = "codex" if model.startswith("gpt-") else "claude"
+        executable = shutil.which(command)
         if executable is None:
-            raise FileNotFoundError("the claude command (Claude Code) is not on PATH")
+            raise FileNotFoundError(f"the {command} command is not on PATH")
         self.executable = Path(executable).resolve()
         self.model = model
         self.timeout_s = MAX_HOURS_PER_REVISION * 3600.0
 
     def command(self) -> list[str]:
+        if self.model.startswith("gpt-"):
+            return [
+                str(self.executable), "exec", "--model", self.model,
+                "--ignore-user-config", "--ignore-rules", "--strict-config", "--skip-git-repo-check",
+                "--ephemeral", "--json", "--sandbox", "danger-full-access",
+                "-c", 'approval_policy="never"',
+                "-c", f'model_reasoning_effort="{EFFORT}"',
+                "-c", "features.apps=false",
+                "-c", "features.plugins=false",
+                "-c", "features.remote_plugin=false",
+                "-c", "features.hooks=false",
+                "-c", "features.memories=false",
+                "-c", "features.image_generation=false",
+                "-c", "features.multi_agent=false",
+                "-c", "features.multi_agent_v2=false",
+                "-c", "features.skill_search=false",
+                "-c", "features.skill_mcp_dependency_install=false",
+                "-c", "features.skip_host_skill_discovery=true",
+                "-c", "skills.bundled.enabled=false",
+                "-c", "skills.include_instructions=false",
+                "-c", "memories.use_memories=false",
+                "-c", "memories.generate_memories=false",
+                "-c", "project_doc_max_bytes=0",
+                "-c", "mcp_servers={}",
+                "-c", 'web_search="disabled"',
+            ]
         return [
             str(self.executable),
             "-p",
