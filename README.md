@@ -45,7 +45,9 @@ conda activate roboarchitect
 pip install numpy msgpack pillow
 ```
 
-RoboArchitect also needs `ffmpeg` on your `PATH` to write the rollout videos, and [Claude Code](https://github.com/anthropics/claude-code) (the `claude` command) to run the coding model.
+RoboArchitect also needs `ffmpeg` on your `PATH` to write the rollout videos. The coding model uses [Claude Code](https://github.com/anthropics/claude-code) (the `claude` command) by default. Models whose names start with `gpt-` use the `codex` command instead; select one with, for example, `--coding-model gpt-6.2-astra`.
+
+The Codex adapter was tested with CLI version `0.170.0`. Put the compatible binary first on `PATH` and authenticate it with access to the requested model. The launcher disables external configuration, rules, skills, plugins, hooks, memory, web search and MCP servers. Codex runs shell commands without sandboxing or approval prompts, so use an environment intended for agent execution. The revision prompt, harness memory, optimization loop and six-hour revision limit are shared with Claude.
 
 Build each benchmark, policy and auxiliary model in its own Python environment by following its official guide, and add `msgpack` to each. Download the checkpoints your setup names (`policy.checkpoint` and `tools`) into your Hugging Face cache.
 

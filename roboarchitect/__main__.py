@@ -133,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--setup", type=Path, required=True, help="a setup file, such as setups/vlabench/xvla_pt.json")
         command.add_argument("--split", type=Path, required=True, help="a split file, such as splits/scenes/vlabench.json")
     evolve.add_argument("--starting-harness", type=Path, default=CODE_ROOT / "roboarchitect" / "starting_harness.py", help="the harness.py to start from; by default, one that passes the policy's actions through unchanged")
-    evolve.add_argument("--coding-model", default="claude-opus-5", help="the model Claude Code uses to revise the harness")
+    evolve.add_argument("--coding-model", default="claude-opus-5", help="the coding model; gpt-* uses Codex, otherwise Claude Code")
     evolve.add_argument("--iterations", type=_positive, default=5, help="the number of revisions")
     evaluate.add_argument("--harness", type=Path, required=True, help="the harness.py to evaluate")
     evaluate.add_argument("--episodes", choices=("training", "held_out"), default="held_out", help="the episodes to evaluate on")
