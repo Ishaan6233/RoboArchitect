@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -34,6 +35,32 @@ def canonical_json_bytes(value: Any) -> bytes:
         ensure_ascii=False,
         allow_nan=False,
     ).encode("utf-8")
+
+
+HELD_OUT_SCENES = "ROBOARCHITECT_HELD_OUT_SCENES"
+
+
+def scene_digests(key: "EpisodeKey") -> tuple[str, str]:
+    """Digests of the scene an episode plays: its task and scenario, and those with its environment seed."""
+    scene = [key.task_id, key.scenario_id]
+    return tuple(hashlib.sha256(canonical_json_bytes(value)).hexdigest() for value in (scene, scene + [key.environment_seed]))
+
+
+def held_out_scene_digests(held_out: Any, training: Any) -> list[str]:
+    """Digests that name the held-out scenes and no training scene: a held-out
+    scenario not used in training at all is listed by task and scenario, so a
+    different seed or horizon does not get around it; one that training shares
+    is listed with its environment seed; one that training plays exactly is not listed."""
+    used = [scene_digests(key) for key in training]
+    scenarios, seeded = {pair for pair, _ in used}, {triple for _, triple in used}
+    listed = set()
+    for key in held_out:
+        pair, triple = scene_digests(key)
+        if pair not in scenarios:
+            listed.add(pair)
+        elif triple not in seeded:
+            listed.add(triple)
+    return sorted(listed)
 
 
 def name_slug(value: str, limit: int) -> str:
