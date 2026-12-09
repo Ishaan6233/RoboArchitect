@@ -37,15 +37,27 @@ def _harness_files(root: Path) -> dict[str, bytes]:
     return result
 
 
-def decision(best: float, revision: float) -> dict[str, Any]:
+def decision(best: float, revision: float, score_to_keep: float | None = None) -> dict[str, Any]:
+    """Stage 1 keeps a revision that scores higher than the best; Stage 2
+    (generalize) keeps one that does not drop below `score_to_keep`."""
     if not math.isfinite(best) or not math.isfinite(revision):
         raise StrictSchemaError("scores must be finite")
-    return {
-        "accepted": revision > best,
+    result = {
+        "accepted": revision > best if score_to_keep is None else revision >= score_to_keep,
         "best_score": float(best),
         "revision_score": float(revision),
         "change": float(revision) - float(best),
     }
+    if score_to_keep is not None:
+        result.update(stage="generalize", score_to_keep=float(score_to_keep))
+    return result
+
+
+def score_to_keep(result: EvaluationResult) -> float:
+    """The Stage-1 score less one standard error of it: a generalizing change
+    may not do measurably worse than the Stage-1 harness on these episodes."""
+    p = min(max(result.score.value, 0.0), 1.0)
+    return result.score.value - math.sqrt(p * (1.0 - p) / max(len(result.outcomes), 1))
 
 
 class HarnessOptimizer:
@@ -59,6 +71,7 @@ class HarnessOptimizer:
         facts: str,
         starting_harness: Path,
         iterations: int,
+        generalize_iterations: int = 0,
     ) -> None:
         self.experiment_dir = Path(experiment_dir).resolve()
         self.evaluator = evaluator
@@ -67,6 +80,7 @@ class HarnessOptimizer:
         self.facts = facts
         self.starting_harness = Path(starting_harness).resolve()
         self.iterations = iterations
+        self.generalize_iterations = generalize_iterations
 
     @property
     def state_path(self) -> Path:
@@ -146,6 +160,8 @@ class HarnessOptimizer:
             staging / "feedback.json",
             {
                 "iteration": index,
+                "stage": "generalize" if "stage1" in state else "master",
+                **({"score_to_keep": state["stage1"]["score_to_keep"]} if "stage1" in state else {}),
                 "metric": self.evaluator.metric,
                 "current_harness_score": self._best_result(state).score.value,
                 "current_harness_recordings": str(best / "evaluation" / "episodes"),
@@ -186,9 +202,9 @@ class HarnessOptimizer:
                 shutil.copytree(best / "harness", staging / "harness")
                 (staging / "harness" / HARNESS_FILE).chmod(0o600)
                 self._feedback(state, index, staging)
-                prompt = revision_prompt(self.facts)
+                prompt = revision_prompt(self.facts, generalize="stage1" in state)
                 (staging / "prompt.txt").write_text(prompt, encoding="utf-8")
-                self._progress(f"iteration {index:04d}: the coding model is revising {state['best']} ...")
+                self._progress(f"iteration {index:04d}: the coding model is {'generalizing' if 'stage1' in state else 'revising'} {state['best']} ...")
                 try:
                     self.coding_model.revise(prompt, staging / "harness", staging / "coding_model_logs")
                 finally:
@@ -198,9 +214,10 @@ class HarnessOptimizer:
                 raise StrictSchemaError("the revision did not change harness.py")
             result, seconds = self._evaluate(self.evaluator, staging / "harness", staging)
             best_score = self._best_result(state).score.value
-            outcome = decision(best_score, result.score.value)
+            outcome = decision(best_score, result.score.value, state["stage1"]["score_to_keep"] if "stage1" in state else None)
             write_json(staging / "decision.json", outcome)
-            self._progress(f"iteration {index:04d}: {result.score.metric}={result.score.value:.4f} vs best {best_score:.4f} -> {'accepted' if outcome['accepted'] else 'rejected'} ({seconds:.0f}s)" + self._warning(result))
+            versus = f"score to keep {outcome['score_to_keep']:.4f}" if "score_to_keep" in outcome else f"best {best_score:.4f}"
+            self._progress(f"iteration {index:04d}: {result.score.metric}={result.score.value:.4f} vs {versus} -> {'accepted' if outcome['accepted'] else 'rejected'} ({seconds:.0f}s)" + self._warning(result))
             self._score_row(
                 index, f"{result.score.value:.6f}", f"{best_score:.6f}",
                 outcome["accepted"], result.errored_episodes, f"{seconds:.0f}",
@@ -219,6 +236,15 @@ class HarnessOptimizer:
         self._write_state(state)
         return state
 
+    def _stage(self, state: dict[str, Any]) -> dict[str, Any]:
+        """At the first Stage-2 iteration, fix the Stage-1 best and the score to keep."""
+        if state["next_iteration"] <= self.iterations or "stage1" in state:
+            return state
+        result = self._best_result(state)
+        stage1 = {"from": state["best"], "score": result.score.value, "score_to_keep": score_to_keep(result)}
+        self._progress(f"stage 2 (generalize): from {stage1['from']} ({result.score.value:.4f}); a revision is kept at {stage1['score_to_keep']:.4f} or above")
+        return dict(state, stage1=stage1)
+
     def _resume_state(self) -> dict[str, Any] | None:
         if self.state_path.is_file():
             state = dict(_load_json(self.state_path))
@@ -227,6 +253,7 @@ class HarnessOptimizer:
         else:
             return None
         while (self.experiment_dir / "iterations" / f"{state['next_iteration']:04d}" / "decision.json").is_file():
+            state = self._stage(state)
             folder = self.experiment_dir / "iterations" / f"{state['next_iteration']:04d}"
             if _load_json(folder / "decision.json")["accepted"]:
                 state["best"] = f"iterations/{state['next_iteration']:04d}"
@@ -239,18 +266,19 @@ class HarnessOptimizer:
             staging = self.experiment_dir / ".final-staging"
             shutil.rmtree(staging, ignore_errors=True)
             shutil.copytree(self.experiment_dir / state["best"] / "harness", staging / "harness")
-            write_json(staging / "final.json", {"from": state["best"], "finished_ns": time.time_ns()})
+            write_json(staging / "final.json", {"from": state["best"], "stage1": state.get("stage1"), "finished_ns": time.time_ns()})
             os.replace(staging, final)
             self._progress(f"final harness: {state['best']}")
         state = dict(state, finished=True)
         self._write_state(state)
         return state
 
-    def _held_out(self) -> dict[str, Any]:
+    def _held_out(self, state: Mapping[str, Any]) -> dict[str, Any]:
         root = self.experiment_dir / "held_out"
         if (root / "comparison.json").is_file():
             return _load_json(root / "comparison.json")
-        self._progress("held-out: evaluating the starting harness and the final harness ...")
+        stage1 = state.get("stage1")
+        self._progress("held-out: evaluating the starting harness" + (", the Stage-1 harness" if stage1 else "") + " and the final harness ...")
         starting, _ = self._evaluate(self.held_out_evaluator, self.experiment_dir / STARTING / "harness", root / "starting")
         final, _ = self._evaluate(self.held_out_evaluator, self.experiment_dir / "final" / "harness", root / "final")
         comparison = {
@@ -259,14 +287,20 @@ class HarnessOptimizer:
             "final_harness": final.score.value,
             "change": final.score.value - starting.score.value,
         }
+        message = f"held-out: starting harness {starting.score.value:.4f} vs final harness {final.score.value:.4f}"
+        if stage1:
+            same = stage1["from"] == state["best"]
+            stage1_score = final.score.value if same else self._evaluate(self.held_out_evaluator, self.experiment_dir / stage1["from"] / "harness", root / "stage1")[0].score.value
+            comparison.update(stage1_harness=stage1_score, generalize_change=final.score.value - stage1_score)
+            message += f" (Stage-1 harness {stage1_score:.4f}{', the same harness' if same else ''})"
         write_json(root / "comparison.json", comparison)
-        self._progress(f"held-out: starting harness {starting.score.value:.4f} vs final harness {final.score.value:.4f}" + self._warning(starting) + self._warning(final))
+        self._progress(message + self._warning(starting) + self._warning(final))
         return comparison
 
     def optimize(self) -> dict[str, Any]:
         (self.experiment_dir / "iterations").mkdir(parents=True, exist_ok=True)
         state = self._resume_state() or self._starting_harness()
-        while not state["finished"] and state["next_iteration"] <= self.iterations:
-            state = self._iteration(state)
+        while not state["finished"] and state["next_iteration"] <= self.iterations + self.generalize_iterations:
+            state = self._iteration(self._stage(state))
         state = self._finish(state)
-        return {"state": state, "held_out": self._held_out()}
+        return {"state": state, "held_out": self._held_out(state)}

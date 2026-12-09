@@ -106,6 +106,23 @@ Copy `paths.example.json` to `paths.json`, replace each placeholder with the pat
 | `--episodes-per-gpu` | episodes run at the same time on each GPU (4 by default) |
 | `--out` | the folder the experiment writes to |
 | `--starting-harness`, `--coding-model`, `--iterations` | see steps 1, 2 and 4 above |
+| `--generalize-iterations` | additional assumption-audit revisions after Stage 1 (0 by default) |
+
+An optional second stage lets equal-score instrumentation and assumption-removal changes continue:
+
+```bash
+python -m roboarchitect evolve \
+    --setup setups/libero_10/pi05.json \
+    --split <a split of clean training and held-out scenes> \
+    --gpus 0 --iterations 5 --generalize-iterations 5 \
+    --out <a folder outside this repository>
+```
+
+Both stages develop on clean scenes only; perturbed suites (LIBERO-Plus, LIBERO-PRO) are evaluated afterwards with `evaluate`, zero-shot. Launch from a clean checkout, because the coding agent may read anything in the project folder, including ignored folders such as `results/`.
+
+Stage 2 starts from the best Stage-1 harness. It restores the selection rule from commit `c6b7bf2`: fix the floor at `p - sqrt(p * (1 - p) / n)`, where `p` is the Stage-1 training score and `n` its episode count, and keep each revision that meets the floor. The latest accepted Stage-2 revision becomes the final harness, even if its score is lower than the Stage-1 score. The Stage-1 harness remains archived and is included in the final held-out comparison; held-out outcomes never select revisions. Declare both stage budgets when starting a run.
+
+This inherited binomial approximation is a search heuristic, not a statistical non-inferiority guarantee for task-averaged metrics or repeated revisions. At a score of 1.0 it allows ties but no decrease. The starting harness remains the policy pass-through; the coding agent builds the controller.
 
 ### Evolve a harness on training scenes, evaluate it on unseen scenes
 

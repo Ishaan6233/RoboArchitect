@@ -30,6 +30,13 @@ def _positive(value: str) -> int:
     return number
 
 
+def _non_negative(value: str) -> int:
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("expected a non-negative integer")
+    return number
+
+
 def check_paths(experiment: Experiment, paths: Paths) -> None:
     pythons = ["harness"]
     repositories = []
@@ -62,6 +69,7 @@ def _prepare(folder: Path, experiment: Experiment, paths: Paths, args: argparse.
                 "starting_harness": str(args.starting_harness.resolve()),
                 "coding_model": args.coding_model,
                 "iterations": args.iterations,
+                "generalize_iterations": args.generalize_iterations,
             }
         )
     target = folder / "experiment.json"
@@ -99,6 +107,7 @@ def command_evolve(args: argparse.Namespace) -> int:
             facts=facts,
             starting_harness=args.starting_harness,
             iterations=args.iterations,
+            generalize_iterations=args.generalize_iterations,
         )
         result = optimizer.optimize()
     json.dump(result, sys.stdout, sort_keys=True, indent=2)
@@ -134,7 +143,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--split", type=Path, required=True, help="a split file, such as splits/scenes/vlabench.json")
     evolve.add_argument("--starting-harness", type=Path, default=CODE_ROOT / "roboarchitect" / "starting_harness.py", help="the harness.py to start from; by default, one that passes the policy's actions through unchanged")
     evolve.add_argument("--coding-model", default="claude-opus-5", help="the coding model; gpt-* uses Codex, otherwise Claude Code")
-    evolve.add_argument("--iterations", type=_positive, default=5, help="the number of revisions")
+    evolve.add_argument("--iterations", type=_positive, default=5, help="the number of Stage-1 revisions; kept only if the score rises")
+    evolve.add_argument("--generalize-iterations", type=_non_negative, default=0, help="additional Stage-2 revisions that audit assumptions; kept at or above the fixed Stage-1 score floor (default: 0)")
     evaluate.add_argument("--harness", type=Path, required=True, help="the harness.py to evaluate")
     evaluate.add_argument("--episodes", choices=("training", "held_out"), default="held_out", help="the episodes to evaluate on")
     for command in (evolve, evaluate):
