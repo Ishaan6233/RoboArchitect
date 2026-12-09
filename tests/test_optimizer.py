@@ -28,6 +28,7 @@ class Evaluator:
 
     def __init__(self, offset=0.):
         self.offset, self.scores = offset, []
+        self.episodes = SimpleNamespace(episodes=())
 
     def evaluate(self, harness, folder):
         value = float(re.findall(r"score=([\d.]+)", (Path(harness) / "harness.py").read_text())[-1])
@@ -37,9 +38,10 @@ class Evaluator:
 
 class Coder:
     def __init__(self, scores):
-        self.scores, self.generalize, self.parents, self.feedback = list(scores), [], [], []
+        self.scores, self.generalize, self.parents, self.feedback, self.environments = list(scores), [], [], [], []
 
-    def revise(self, prompt, harness, logs):
+    def revise(self, prompt, harness, logs, environment=None):
+        self.environments.append(environment)
         self.generalize.append("## What to aim at: generalize" in prompt)
         self.feedback.append(json.loads((harness.parent / "feedback.json").read_text()))
         path = harness / "harness.py"

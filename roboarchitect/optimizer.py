@@ -11,6 +11,7 @@ from typing import Any, Mapping
 from roboarchitect.coding_model import CodingModel
 from roboarchitect.evaluation import EvaluationResult, Evaluator, write_json
 from roboarchitect.protocol import StrictSchemaError
+from roboarchitect.records import HELD_OUT_SCENES, held_out_scene_digests
 from roboarchitect.prompt import revision_prompt
 
 
@@ -172,6 +173,13 @@ class HarnessOptimizer:
             },
         )
 
+    def _held_out_scenes(self) -> Path:
+        """The list the simulator worker checks while the coding agent runs: digests only, no scene names."""
+        path = self.experiment_dir / "held_out_scenes.txt"
+        digests = held_out_scene_digests(self.held_out_evaluator.episodes.episodes, self.evaluator.episodes.episodes)
+        path.write_text("".join(f"{digest}\n" for digest in digests), encoding="utf-8")
+        return path
+
     def _keep_workspace(self, staging: Path) -> int:
         moved = 0
         for path in sorted((staging / "harness").iterdir()):
@@ -206,7 +214,7 @@ class HarnessOptimizer:
                 (staging / "prompt.txt").write_text(prompt, encoding="utf-8")
                 self._progress(f"iteration {index:04d}: the coding model is {'generalizing' if 'stage1' in state else 'revising'} {state['best']} ...")
                 try:
-                    self.coding_model.revise(prompt, staging / "harness", staging / "coding_model_logs")
+                    self.coding_model.revise(prompt, staging / "harness", staging / "coding_model_logs", {HELD_OUT_SCENES: str(self._held_out_scenes())})
                 finally:
                     kept = self._keep_workspace(staging)
                 self._progress(f"iteration {index:04d}: revised; moved {kept} extra file(s) from the harness folder to workspace/; evaluating ...")

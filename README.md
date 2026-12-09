@@ -98,6 +98,8 @@ Copy `paths.example.json` to `paths.json`, replace each placeholder with the pat
 4. repeats steps 2 and 3 for `--iterations` iterations (5 by default).
 5. evaluates the starting harness and the final best harness on the held-out episodes.
 
+While the coding model revises, the simulator refuses held-out scenes for every process it starts (`held_out_scenes.txt` in the experiment folder lists their digests, not their names); the optimizer's own evaluations are not restricted.
+
 | Argument | Meaning |
 |---|---|
 | `--setup` | the setup file: benchmark, policy, auxiliary models and score |

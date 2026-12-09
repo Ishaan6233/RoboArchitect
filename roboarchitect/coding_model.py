@@ -72,7 +72,7 @@ class CodingModel:
             EFFORT,
         ]
 
-    def revise(self, prompt: str, harness_dir: Path, log_dir: Path) -> None:
+    def revise(self, prompt: str, harness_dir: Path, log_dir: Path, extra_environment: dict[str, str] | None = None) -> None:
         harness_dir = Path(harness_dir).resolve()
         log_dir = Path(log_dir)
         log_dir.mkdir(parents=True, exist_ok=True)
@@ -80,6 +80,7 @@ class CodingModel:
         before = harness.read_text(encoding="utf-8")
         environment = dict(os.environ)
         environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        environment.update(extra_environment or {})
         transcript = log_dir / "transcript.jsonl"
         started = time.time()
         with open(transcript, "w") as handle:
