@@ -17,12 +17,31 @@ REVISION_PROMPT = (
     'Everything between the observation arriving and the action leaving is yours to change.\n'
     '\n'
     '\n'
-    '## What to aim at\n'
-    'Make the robot succeed on more episodes. Work out what is going wrong first, from the recordings described below, and only then change the code. Say what the failure is before you fix it.\n'
-    '\n'
-    'Whatever you change must be a general improvement to the robot agent. It has to keep working on tasks and scenes you have never seen, not just the ones in these recordings.\n'
+    '<<AIM>>\n'
     '\n'
     'How much you change is your call -- one line or a rewrite. Write a short note of what you changed and why into `../workspace/CHANGES.md`: what you saw in the recordings, what you concluded, and what you did about it. Finish by saying the same thing in your last message.\n'
+    '\n'
+    '## Ground decisions in observations and test their consequences\n'
+    'Build a controller that follows this decision-and-evidence contract. You choose its data structures, skills, control strategy and model use. The same contract applies to behavior proposed by a policy, generated code or a mixture; it prescribes no manipulation sequence or fixed division of control.\n'
+    '\n'
+    '1. Ground the current requirements. Derive identities, quantities, relations, final states and dependencies from the runtime instruction. Give required outcomes and physical instance hypotheses stable episode-local identifiers. Associate each hypothesis with measured geometry, its coordinate frame, source observations and uncertainty. Where calibrated depth exists, explicit measured 3D state must constrain consequential spatial decisions. Distinguish observed, predicted and unknown state; check temporal and geometric consistency, and retain uncertainty when views or models disagree.\n'
+    '\n'
+    '2. Predict candidate effects. At a consequential choice, identify the current goal, relevant hypotheses, candidate behavior and expected observable effect. Compare alternatives when useful, including their supported continuations. State the geometric, action and budget constraints checked and those the available interfaces cannot establish. Validate units, frames and tool-output meaning before depending on them. Approximate hand-motion predictions do not certify whole-arm feasibility, contact or settling.\n'
+    '\n'
+    '3. Choose and execute from the evidence. Explain how grounded state and uncertainty determine the selected candidate and any intervention. Merely computing or logging geometry does not satisfy this requirement. Continuing a policy action can be justified; so can selecting another candidate when evidence supports it. Bound sensing, computation and attempts by the remaining budget; isolate an unsupported component while preserving supported behavior and unresolved goals.\n'
+    '\n'
+    '4. Verify and update. Define observable postconditions before execution. When a subsequent observation arrives, compare achieved effects with the prediction before relying on them in dependent actions. Keep attempted, verified and unresolved outcomes distinct: a command, timeout or finished sequence is not evidence of its intended effect. Missing evidence leaves the check unknown; choose an appropriate bounded observation, continuation or recovery. Invalidate dependent beliefs and previously verified outcomes when their supporting conditions change. If the episode ends before verification, leave it unresolved. Internal checks do not replace independent task evaluation.\n'
+    '\n'
+    '5. Make the reasoning inspectable. Use tools.record(event_type, status, detail, result=...) at meaningful decision boundaries and when hypotheses change, rather than repeating the whole scene every control step. status must be one of started, ok, optional_error, infrastructure_error, triggered or skipped; put verification verdicts inside result. A result over the EVENT_RESULT_MAX_* limits in roboarchitect/harness/api.py raises inside act and ends the episode as a failure. Link the following records using episode-local identifiers and observation step indices; the action trace supplies the executed action at each step:\n'
+    '  - grounding: hypothesis_id, instance_id, source_steps, frame, geometry, uncertainty, state (observed, predicted or unknown); geometry is a compact measured summary or an explicit unknown.\n'
+    '  - decision: decision_id, goal_id, goal, hypothesis_ids, candidates, chosen_id, reason. State the instruction-derived outcome in goal. Each candidate has a candidate_id, source, predicted effect, checked constraints and unsupported predictions; reference the observation steps and frames used for numerical targets.\n'
+    '  - verification: decision_id, source_steps, measurements, verdict (verified, contradicted or unknown), goal_updates, belief_updates. It must refer to the prediction it tests; a later inference must not be relabelled as a direct observation.\n'
+    '\n'
+    'Before relying on a new check, test its errors against independently supported training evidence about the particular condition checked; final episode success is not a label for every intermediate condition. Repeated answers sharing a source are not independent confirmation. Start with record-only checks where reliability is unknown, then test interventions in closed-loop training probes and check successful episodes for regressions. The same harness can score differently when the same episodes are evaluated again; compare a change against that variation, and check whether the changed mechanism actually executed. Recorded observations can test consistency but cannot establish an unexecuted action\'s benefit.\n'
+    '\n'
+    'For each revision, document in CHANGES.md: the failure or unsupported assumption; links to supporting episodes, steps and decision records; the general correction; and counterexamples and regression checks. Inspect successful episodes for prediction errors, retries, contradictions and wasted steps. Demonstrate on permitted training examples that relevant changes in measured state can change a decision, and that expressing the same state in another coordinate frame does not change the decision. Record when a decision path was not exercised; schema-valid traces and synthetic checks alone do not establish closed-loop robustness.\n'
+    '\n'
+    'Treat as an assumption anything the code takes as fixed that this episode\'s instruction, its observations or the setup facts below do not establish. Derive decision thresholds from permitted training evidence and calibration from the setup facts below and the API definitions. Test permitted training-only counterexamples; never use held-out outcomes or external experiment results to select revisions. Implement shared mechanisms over runtime goals and observed instances, with no task lookup tables or task-specific controller recipes.\n'
     '\n'
     '## The one file that runs, and where everything else goes\n'
     '`harness.py` in your current directory is the whole robot agent, and it is the only file that runs. Edit it in place. Keep the agent in that one file only.\n'
@@ -95,7 +114,8 @@ REVISION_PROMPT = (
     '## The recordings are your evidence\n'
     '`../feedback.json` gives you the folders that hold them.\n'
     '  - `current_harness_recordings` -- the recordings of the `harness.py` you have now, running the whole episode set.\n'
-    '  - `rejected_revision_recordings` -- present only sometimes. It is a change that was already tried and did not do better, with its own full recordings in the same shape.\n'
+    '  - `stage` -- master (raise training success) or generalize (audit assumptions while meeting the fixed training score floor). In generalize, `score_to_keep` gives the minimum accepted score.\n'
+    '  - `rejected_revision_recordings` -- present only sometimes. It is a change that was already tried and not kept, with its own full recordings in the same shape.\n'
     '\n'
     'Read them yourself with Bash, Grep and Read, and analyse them with python. Each episode folder holds:\n'
     "  - `trace.jsonl` : line 0 names the task, says whether the episode succeeded and how it ended, and lists every camera with its size and the picture file that holds it. Every later line is one step, with `step`, `instruction` (what the policy was given), `action` (the numbers that were returned), `state` (the robot's own readings that step: gripper pose, and where the setup reports it, how far apart the fingers are), `depth` (per camera: how much of the depth picture was usable, and its smallest, middle and largest distance) and `events`.\n"
@@ -119,6 +139,24 @@ REVISION_PROMPT = (
     '\n'
 )
 
+
+AIM_SLOT = "<<AIM>>"
+
+MASTER_AIM = (
+    '## What to aim at\n'
+    'Make the robot succeed on more episodes. Study the recordings before changing the code. Identify a failure mechanism, an incorrect prediction or an unsupported assumption, including in episodes that already succeed. State the evidence and the correction you will test.\n'
+    '\n'
+    'Whatever you change must be a general improvement to the robot agent. It has to keep working on tasks and scenes you have never seen, not just the ones in these recordings.\n'
+)
+
+GENERALIZE_AIM = (
+    '## What to aim at: generalize\n'
+    'Audit the current harness for assumptions supported only by the development scenes. Remove or test those assumptions using permitted training evidence, retaining the observation-grounded requirements below. Each change must act through mechanisms shared by all tasks; a change that serves only one task, scene or initial state is not allowed. You still choose the controller and its implementation.\n'
+    '\n'
+    'The acceptance floor `score_to_keep` in ../feedback.json was fixed from the best Stage-1 result. A revision is kept when its independently measured training score meets that floor; a higher score is not required. The floor is a search heuristic, not proof of unchanged performance or improved robustness.\n'
+    '\n'
+    'In ../workspace/CHANGES.md, identify the assumption or measurement problem, its supporting evidence, the general correction and the counterexamples and regressions checked. An equal-score revision can improve instrumentation or remove an unsupported assumption. Held-out outcomes remain unavailable for development and selection.\n'
+)
 
 ACROSS_EPISODES_SLOT = "<<ACROSS_EPISODES>>"
 
@@ -215,7 +253,8 @@ def experiment_facts(setups: Mapping[str, Setup], primary: str, metric: str, gpu
     return "\n\n".join(lines)
 
 
-def revision_prompt(notes: str) -> str:
-    base = REVISION_PROMPT.replace(ACROSS_EPISODES_SLOT, ACROSS_EPISODES)
+def revision_prompt(notes: str, generalize: bool = False) -> str:
+    base = REVISION_PROMPT.replace(AIM_SLOT, (GENERALIZE_AIM if generalize else MASTER_AIM).rstrip("\n"))
+    base = base.replace(ACROSS_EPISODES_SLOT, ACROSS_EPISODES)
     notes_section = f"## Facts about THIS setup\n{notes.strip()}\n" if notes.strip() else ""
     return base + f"{MEMORY_NOTES.strip()}\n\n\n" + notes_section
