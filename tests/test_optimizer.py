@@ -133,5 +133,25 @@ class GeneralizeStageTests(unittest.TestCase):
         self.assertAlmostEqual(result["held_out"]["final_harness"], .845)
 
 
+    def test_finished_run_extends_with_larger_budget(self):
+        first = self.run_optimizer([.95, .95], iterations=1, generalize_iterations=1).optimize()
+        run = self.run_optimizer([.96], iterations=1, generalize_iterations=2)
+        held_out = self.root / "run/held_out"
+        revise = self.coder.revise
+        self.coder.revise = lambda *a: (self.assertFalse(held_out.exists()), revise(*a))
+        result = run.optimize()
+        self.assertEqual(self.coder.generalize, [True])
+        self.assertEqual(self.coder.parents, [.95])
+        self.assertEqual(result["state"]["best"], "iterations/0003")
+        self.assertEqual(result["state"]["stage1"], first["state"]["stage1"])
+        archive = self.root / "run.after-0002"
+        self.assertEqual(archive.stat().st_mode & 0o777, 0)
+        archive.chmod(0o700)
+        self.assertEqual(json.loads((archive / "final/final.json").read_text())["from"], "iterations/0002")
+        self.assertTrue((archive / "held_out/comparison.json").is_file())
+        self.assertAlmostEqual(result["held_out"]["final_harness"], .86)
+        self.assertEqual(self.run_optimizer([], iterations=1, generalize_iterations=2).optimize()["state"]["best"], "iterations/0003")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -260,6 +260,23 @@ class HarnessOptimizer:
             state["next_iteration"] += 1
         return state
 
+    def _reopen(self, state: dict[str, Any]) -> dict[str, Any]:
+        """A finished run given a larger budget continues. Its final and held-out
+        results move beside the experiment folder, locked, so the coding agent
+        does not come across held-out outcomes while it revises."""
+        done = state["next_iteration"] - 1
+        archive = self.experiment_dir.parent / f"{self.experiment_dir.name}.after-{done:04d}"
+        archive.mkdir(exist_ok=True)
+        archive.chmod(0o700)
+        for name in ("final", "held_out"):
+            if (self.experiment_dir / name).exists():
+                os.rename(self.experiment_dir / name, archive / name)
+        state = dict(state, finished=False)
+        self._write_state(state)
+        archive.chmod(0)
+        self._progress(f"reopened after iteration {done:04d} for {self.iterations + self.generalize_iterations - done} more; the earlier final and held-out results are in {archive} (mode 000; chmod 700 to read)")
+        return state
+
     def _finish(self, state: dict[str, Any]) -> dict[str, Any]:
         final = self.experiment_dir / "final"
         if not final.exists():
@@ -300,6 +317,8 @@ class HarnessOptimizer:
     def optimize(self) -> dict[str, Any]:
         (self.experiment_dir / "iterations").mkdir(parents=True, exist_ok=True)
         state = self._resume_state() or self._starting_harness()
+        if state["finished"] and state["next_iteration"] <= self.iterations + self.generalize_iterations:
+            state = self._reopen(state)
         while not state["finished"] and state["next_iteration"] <= self.iterations + self.generalize_iterations:
             state = self._iteration(self._stage(state))
         state = self._finish(state)
