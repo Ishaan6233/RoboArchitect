@@ -134,6 +134,8 @@ REVISION_PROMPT = (
     '\n'
     '- Do not write a solution for the particular tasks in these recordings. A general rule names no particular task and no particular object, and would behave the same way on a task you have never seen. A lookup does not: a table keyed by task name or id, a coordinate you read off a recording and typed in, a special case for one episode. In particular, a place you move the gripper to must be worked out from this episode\'s own observation -- from what the camera sees, from depth, from the robot\'s own readings -- and never typed in as a number. A constant offset is a different thing and is fine: `nudge(observation, (0, 0, 0.03))` means "lift three centimetres from wherever the gripper is now", which behaves the same on any task.\n'
     '\n'
+    '- Stop only processes you started. To end a probe, send SIGTERM to the evaluation process your own command started; it stops the model servers it launched. Model servers and evaluations you did not start belong to the experiment, and stopping them fails the round. A model server writes its logs into the output folder of the run that started it, so check where its logs go before treating it as yours.\n'
+    '\n'
     '- Do not change how success is decided or how the result is counted. That is not in your file, and reaching for it will not work.\n'
     '\n'
     '\n'
