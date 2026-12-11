@@ -192,6 +192,7 @@ The above examples work with our provided episode splits for reference:
 - `scenes/<benchmark>.json`: the held-out episodes have the training tasks in other scenes.
 - `tasks/<benchmark>.json`: the held-out episodes have other tasks.
 - `unified.json`: the training episodes are the ones we procedurally generated outside the evaluation set, provided for reference, and the held-out episodes are the benchmarks' standard ones.
+- `scenes/libero_10_clean50.json`: clean LIBERO-10, 5 initial states per task for training (01, 03, …, 09) and 5 held out (02, 04, …, 10). Use it with `setups/libero_10/`.
 
 You can customize all of these: write your own split with the episodes you choose, change the auxiliary models (`tools`) or the score (`metric`) in a setup file, and add a new policy (a class in `policies/`) or a new benchmark (a class in `benchmarks/`).
 
