@@ -133,6 +133,13 @@ def command_evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_videos(args: argparse.Namespace) -> int:
+    from roboarchitect.videos import render_wins
+
+    print("\n".join(map(str, render_wins(args.baseline, args.harness, args.out))) or "the harness won no episode")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m roboarchitect")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -154,6 +161,11 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--out", type=Path, required=True, help="the folder to write the experiment to")
     evolve.set_defaults(handler=command_evolve)
     evaluate.set_defaults(handler=command_evaluate)
+    videos = commands.add_parser("videos", help="side-by-side videos of every episode the harness won and the baseline lost")
+    videos.add_argument("--baseline", type=Path, required=True)
+    videos.add_argument("--harness", type=Path, required=True)
+    videos.add_argument("--out", type=Path, required=True)
+    videos.set_defaults(handler=command_videos)
     args = parser.parse_args(argv)
     registry = ProcessRegistry()
     with process_registry(registry), interruption_handlers(registry):
