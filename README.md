@@ -176,6 +176,17 @@ python -m roboarchitect evaluate \
 
 This evaluates one harness, given with `--harness`, on the held-out episodes, or on the training episodes with `--episodes training`.
 
+### Run a whole experiment with one command
+
+```bash
+make experiment                      # python -m roboarchitect experiment experiments/libero10_clean50_to_pro_swap.json
+make experiment CONFIG=<your config>
+```
+
+An experiment config holds `out`, the arguments of `evolve` (`"evolve"`) and, for each test, the arguments of `evaluate` (`"tests"`: name → `--setup`, `--split`, …). The command runs `evolve` into `out/evolution`, then `evaluate`s the starting harness, the Stage-1 harness and the final harness on each test's held-out episodes, with `evolve`'s `--gpus`, `--episodes-per-gpu` and `--paths`, into `out/tests/<test>/<harness>` (named after the iteration, so an extended run gets new folders). Episodes that stop with an infrastructure error are run once more. Last, `out/tests/<test>/videos_<final>/` gets side-by-side videos of every episode the final harness won and the starting harness lost: `full/` and `highlight/` (the takeover in slow motion). Rerun the same command after any stop; it resumes from disk. Run it from the repository root, with `out` outside the repository, which the coding model can read.
+
+The videos also work on any two evaluation folders: `make videos BASE=<starting harness out>/held_out HARNESS=<harness out>/held_out OUT=<dir>`.
+
 ## Ready-made setups and splits
 
 The above examples work with our provided episode splits for reference:
@@ -205,6 +216,7 @@ policies/        server per robot policy (VLA)
 auxiliary/       server per auxiliary model
 setups/          ready-made setups: a policy on a benchmark, with its auxiliary models and score
 splits/          ready-made lists of training and held-out episodes
+experiments/     configs for `python -m roboarchitect experiment`
 ```
 
 ## Citation

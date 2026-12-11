@@ -133,6 +133,13 @@ def command_evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_experiment(args: argparse.Namespace) -> int:
+    from roboarchitect.experiment import run
+
+    run(args.config)
+    return 0
+
+
 def command_videos(args: argparse.Namespace) -> int:
     from roboarchitect.videos import render_wins
 
@@ -140,7 +147,7 @@ def command_videos(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m roboarchitect")
     commands = parser.add_subparsers(dest="command", required=True)
     evolve = commands.add_parser("evolve", help="evolve a harness on the training episodes, then evaluate the starting and the final harness on the held-out episodes")
@@ -161,12 +168,19 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--out", type=Path, required=True, help="the folder to write the experiment to")
     evolve.set_defaults(handler=command_evolve)
     evaluate.set_defaults(handler=command_evaluate)
+    experiment = commands.add_parser("experiment", help="evolve, evaluate each harness on each test, and render videos, from a config in experiments/")
+    experiment.add_argument("config", type=Path)
     videos = commands.add_parser("videos", help="side-by-side videos of every episode the harness won and the baseline lost")
     videos.add_argument("--baseline", type=Path, required=True)
     videos.add_argument("--harness", type=Path, required=True)
     videos.add_argument("--out", type=Path, required=True)
+    experiment.set_defaults(handler=command_experiment)
     videos.set_defaults(handler=command_videos)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
     registry = ProcessRegistry()
     with process_registry(registry), interruption_handlers(registry):
         try:

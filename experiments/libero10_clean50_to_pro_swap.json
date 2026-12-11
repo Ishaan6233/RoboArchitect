@@ -1,0 +1,9 @@
+{
+  "comment": "π0.5 evolved on 50 clean LIBERO-10 episodes (5 improve + 5 generalize revisions), then evaluated zero-shot on LIBERO-Pro-10 swap (the paper's held-out initial states 02-10). evolve and each test take the CLI's own arguments. Run from the repository root; out must be outside it.",
+  "out": "../roboarchitect_experiments/libero10_clean50_to_pro_swap",
+  "evolve": ["--setup", "setups/libero_10/pi05.json", "--split", "splits/scenes/libero_10_clean50.json",
+             "--gpus", "0", "--iterations", "5", "--generalize-iterations", "5"],
+  "tests": {
+    "libero_pro_swap": ["--setup", "setups/libero_pro_10_swap/pi05.json", "--split", "splits/scenes/libero_pro_10_swap.json"]
+  }
+}
