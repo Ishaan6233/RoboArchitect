@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any
 
@@ -111,6 +111,32 @@ def summarise_tool_result(capability: str, result: Any) -> dict[str, Any] | None
     return None
 
 
+CORRUPTION_MODES = ("frozen", "reversed", "noise", "dropout")
+CORRUPTION_NOISE = 0.5
+
+
+@dataclass(frozen=True)
+class Corruption:
+    """A fault the controller puts into every policy proposal from `onset` for `steps` steps; the harness sees only
+    the corrupted proposal. frozen repeats the window's first proposal; reversed negates the motion channels; noise
+    adds seeded Gaussian noise to them; dropout stops all motion and holds the gripper command."""
+
+    mode: str
+    onset: int
+    steps: int
+
+    def __post_init__(self) -> None:
+        if self.mode not in CORRUPTION_MODES or type(self.onset) is not int or self.onset < 0 or type(self.steps) is not int or self.steps < 1:
+            raise StrictSchemaError(f"corruption: expected a mode in {CORRUPTION_MODES}, onset >= 0 and steps >= 1")
+
+    @property
+    def name(self) -> str:
+        return f"{self.mode}-{self.onset}"
+
+    def active(self, step: int) -> bool:
+        return self.onset <= step < self.onset + self.steps
+
+
 @dataclass(frozen=True)
 class ToolEndpoint:
     url: str
@@ -164,6 +190,9 @@ class Toolbox:
         self._step_index = 0
         self._request_id = "uninitialized"
         self._session_id = "uninitialized"
+        self._corruption: Corruption | None = None
+        self._policy_seed = 0
+        self._held: np.ndarray | None = None
         for capability, client in self._clients.items():
             expected_kind = "policy" if capability == "vla" else capability
             if client.endpoint.expected_identity.service_kind != expected_kind:
@@ -298,7 +327,41 @@ class Toolbox:
         if result.request_id != request.request_id or result.session_id != request.session_id:
             self.record("tool_call", "infrastructure_error", "response identity mismatch", "vla")
             raise ToolError("vla: response identity mismatch")
-        return result
+        return self._corrupt(result)
+
+    def _corrupt(self, chunk: ActionChunk) -> ActionChunk:
+        corruption = self._corruption
+        if corruption is None or not corruption.active(self._step_index):
+            return chunk
+        if chunk.spec.value_encoding != "normalized_controller":
+            raise ToolError("corruption probes need normalized controller actions")
+        values = np.array(chunk.values, dtype=np.float32)
+        motion = np.array([kind == "delta" for kind in chunk.spec.channel_semantics])
+        if self._held is None or self._held.shape != values.shape:
+            self._held = values.copy()
+        if corruption.mode == "frozen":
+            values = self._held.copy()
+        elif corruption.mode == "reversed":
+            values[:, motion] *= -1.0
+        elif corruption.mode == "noise":
+            noise = np.random.default_rng([self._policy_seed, self._step_index]).normal(0.0, CORRUPTION_NOISE, values.shape)
+            values[:, motion] += noise[:, motion].astype(np.float32)
+        else:
+            values[:, motion] = 0.0
+            values[:, ~motion] = self._held[:, ~motion]
+        return replace(chunk, values=np.clip(values, -1.0, 1.0).astype(np.float32))
+
+    def note_served_proposal(self, values: Any) -> None:
+        """A proposal replay served from a recording: the window's first one is what frozen and dropout hold."""
+        if self._corruption is not None and self._corruption.active(self._step_index) and self._held is None:
+            self._held = np.array(values, dtype=np.float32)
+
+    def export_policy_state(self, session_id: str) -> Any:
+        return self._clients["vla"].invoke("export_session", {}, session_id, uuid.uuid4().hex)
+
+    def restore_policy_state(self, session_id: str, state: Mapping[str, Any]) -> None:
+        if self._clients["vla"].invoke("restore_session", dict(state), session_id, uuid.uuid4().hex) != {"restored": True}:
+            raise ToolError("vla restore_session: invalid response")
 
     def dispatch_relay(
         self,
@@ -354,7 +417,8 @@ class Toolbox:
         result = caller(parser(payload))
         return result.to_mapping()
 
-    def reset_policy(self, session_id: str, payload: Mapping[str, Any]) -> None:
+    def reset_policy(self, session_id: str, payload: Mapping[str, Any], corruption: Corruption | None = None) -> None:
+        self._corruption, self._held, self._policy_seed = corruption, None, int(payload.get("policy_seed", 0))
         client = self._clients.get("vla")
         if client is None:
             return

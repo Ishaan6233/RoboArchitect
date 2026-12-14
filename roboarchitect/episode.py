@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import gzip
+import hashlib
 import io
 import json
 import os
@@ -8,15 +10,16 @@ import signal
 import subprocess
 import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
 
 from roboarchitect.harness import HarnessMemory, HarnessProcess, HarnessProcessConfig, StepEvent, ToolEndpoint
+from roboarchitect.harness.tools import Corruption
 from roboarchitect.inputs import CODE_ROOT, Paths, Setup
-from roboarchitect.messages import read_frame, write_frame
+from roboarchitect.messages import decode_message, encode_message, read_frame, write_frame
 from roboarchitect.model_servers import child_environment
 from roboarchitect.processes import register_process, unregister_process
 from roboarchitect.protocol import ActionChunk, Observation, StrictSchemaError
@@ -27,6 +30,8 @@ VIDEO_FRAME_RATE = 20
 VIDEO_CRF = "14"
 VIDEO_PIXEL_FORMAT = "yuv444p"
 VIDEO_PRESET = "veryfast"
+LOSSLESS_CODEC = ("-c:v", "libx264rgb", "-qp", "0", "-preset", VIDEO_PRESET, "-threads", "1")
+TAPE_FILE = "tape.msgpack.gz"
 SIMULATOR_START_TIMEOUT_S = 600.0
 SIMULATOR_CALL_TIMEOUT_S = 600.0
 
@@ -195,6 +200,40 @@ class RolloutResult:
     success: bool
     steps: int
     files: Mapping[str, bytes]
+    # What a later revision replays: the tape and a lossless video per camera. Empty when they could not be written.
+    replay_files: Mapping[str, bytes] = field(default_factory=dict)
+    # The step where the episode left the recording it replayed: None if it never did, 0 if it had none.
+    branch_step: int | None = 0
+
+
+def observation_digest(observation: Observation) -> str:
+    return hashlib.sha256(encode_message(observation.to_mapping())).hexdigest()
+
+
+def lossless_video(name: str) -> str:
+    return f"camera-{name}.mkv"
+
+
+class Recording:
+    """One recorded episode as a revision replays it: per step, the digest of what the harness saw, every call it made
+    with its answer, and its action; and the camera pictures, lossless, since rendering differs slightly between runs.
+    Physics replays exactly from the recorded actions, so the simulator supplies depth and robot state."""
+
+    def __init__(self, folder: Path) -> None:
+        tape = decode_message(gzip.decompress((folder / TAPE_FILE).read_bytes()))
+        self.success: bool = tape["success"]
+        self.steps: list[dict[str, Any]] = tape["steps"]
+        self.frames = {name: decode_video((folder / lossless_video(name)).read_bytes(), *shape) for name, shape in tape["cameras"].items()}
+
+    @classmethod
+    def load(cls, folder: Path) -> "Recording | None":
+        return cls(folder) if (folder / TAPE_FILE).is_file() else None
+
+    def observation(self, index: int, live: Observation) -> Observation | None:
+        if set(live.cameras) != set(self.frames) or any(index >= len(frames) for frames in self.frames.values()):
+            return None
+        cameras = {name: replace(camera, rgb=self.frames[name][index]) for name, camera in live.cameras.items()}
+        return replace(live, cameras=cameras)
 
 
 def _round_list(values, places: int = 5) -> list:
@@ -295,16 +334,19 @@ def trace_bytes(
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def encode_video(frames, width: int, height: int) -> bytes:
+def encode_video(frames, width: int, height: int, lossless: bool = False) -> bytes:
     with tempfile.TemporaryDirectory() as directory:
-        target = Path(directory) / "camera.mp4"
+        target = Path(directory) / ("camera.mkv" if lossless else "camera.mp4")
+        codec = LOSSLESS_CODEC if lossless else (
+            "-c:v", "libx264", "-preset", VIDEO_PRESET, "-threads", "1",
+            "-pix_fmt", VIDEO_PIXEL_FORMAT, "-crf", VIDEO_CRF,
+        )
         command = [
             "ffmpeg", "-loglevel", "error", "-y",
             "-f", "rawvideo", "-pix_fmt", "rgb24",
             "-s", f"{width}x{height}", "-framerate", str(VIDEO_FRAME_RATE),
             "-i", "pipe:0", "-an",
-            "-c:v", "libx264", "-preset", VIDEO_PRESET, "-threads", "1",
-            "-pix_fmt", VIDEO_PIXEL_FORMAT, "-crf", VIDEO_CRF,
+            *codec,
             str(target),
         ]
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -322,6 +364,34 @@ def encode_video(frames, width: int, height: int) -> bytes:
         finally:
             process.stderr.close()
         return target.read_bytes()
+
+
+def decode_video(payload: bytes, height: int, width: int) -> np.ndarray:
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "camera.mkv"
+        source.write_bytes(payload)
+        result = subprocess.run(
+            ["ffmpeg", "-loglevel", "error", "-i", str(source), "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+            capture_output=True, check=True, timeout=300,
+        )
+    return np.frombuffer(result.stdout, dtype=np.uint8).reshape(-1, height, width, 3)
+
+
+def replay_files(steps: list[StepRecord], tape: list[dict[str, Any]], success: bool) -> dict[str, bytes]:
+    """The tape and a lossless video per camera; none at all if a video cannot be written or does not read back exactly."""
+    cameras = {name: camera.rgb.shape[:2] for name, camera in sorted(steps[0].observation.cameras.items())}
+    files = {}
+    try:
+        for name, (height, width) in cameras.items():
+            payload = encode_video((step.observation.cameras[name].rgb for step in steps), width, height, lossless=True)
+            frames = decode_video(payload, height, width)
+            if len(frames) != len(steps) or any(not np.array_equal(frames[index], step.observation.cameras[name].rgb) for index, step in enumerate(steps)):
+                return {}
+            files[lossless_video(name)] = payload
+    except Exception:
+        return {}
+    files[TAPE_FILE] = gzip.compress(encode_message({"success": success, "cameras": {name: list(shape) for name, shape in cameras.items()}, "steps": tape}), 6)
+    return files
 
 
 def _png(rgb) -> bytes:
@@ -417,7 +487,9 @@ class EpisodeRollout:
         harness_pool: HarnessProcessPool,
         memory: HarnessMemory,
         pool_tag: str,
+        corruption: Corruption | None = None,
     ) -> None:
+        self.corruption = corruption
         self.setup = setup
         self.harness_path = Path(harness_dir).resolve() / "harness.py"
         self.tool_endpoints = dict(tool_endpoints)
@@ -445,7 +517,13 @@ class EpisodeRollout:
             )
         )
 
-    def __call__(self, key: EpisodeKey) -> RolloutResult:
+    def __call__(self, key: EpisodeKey, reference: Path | None = None, branch_at: int | None = None) -> RolloutResult:
+        """Play one episode. With `reference`, the folder of a recording of this episode, replay it: the harness gets
+        the recorded observations and answers for as long as it makes the recorded calls and actions, then the
+        episode continues live from exactly that state. `branch_at` leaves the recording at that step at the latest."""
+        recording = None if reference is None else Recording.load(Path(reference))
+        tape: list[dict[str, Any]] = []
+        branch_step: int | None = None if recording is not None else 0
         session_id = key.folder_name()
         runtime_dir = self.runtime_root / session_id
         shutil.rmtree(runtime_dir, ignore_errors=True)
@@ -477,17 +555,35 @@ class EpisodeRollout:
                 "adapter": self.setup.policy.adapter,
                 "task": key.task_id.removeprefix(f"{self.setup.environment.suite}::"),
             }
-            harness.reset(session_id, policy_reset)
+            harness.reset(session_id, policy_reset, self.corruption)
+            if recording is not None:
+                harness.replay()
             for _ in range(key.horizon):
                 observation = self.setup.validate_observation(simulator.observe())
                 if observation.episode_id != session_id:
                     raise StrictSchemaError("the simulator returned an observation of another episode")
+                index = len(steps)
+                if harness.replaying:
+                    recorded = None if index == branch_at or index >= len(recording.steps) else recording.observation(index, observation)
+                    if recorded is not None and observation_digest(recorded) == recording.steps[index]["observation"]:
+                        observation = recorded
+                    else:
+                        harness.diverge()
+                if branch_step is None and not harness.replaying:
+                    branch_step = index
                 if not full_horizon and simulator.succeeded():
                     success = True
                     steps.append(StepRecord(observation, None, ()))
+                    tape.append({"observation": observation_digest(observation), "calls": [], "action": None})
                     break
-                result = harness.act(observation, session_id, f"{session_id}#step{observation.step_index:06d}")
+                expected = recording.steps[index]["calls"] if harness.replaying else None
+                result = harness.act(observation, session_id, f"{session_id}#step{observation.step_index:06d}", expected)
                 action = self.setup.validate_action(result.action)
+                if harness.replaying and encode_message(action.to_mapping()) != encode_message(recording.steps[index]["action"]):
+                    harness.diverge()
+                if branch_step is None and not harness.replaying:
+                    branch_step = index
+                tape.append({"observation": observation_digest(observation), "calls": harness.step_calls, "action": action.to_mapping()})
                 steps.append(StepRecord(observation, action, result.events))
                 simulator.apply(action)
                 if not full_horizon and simulator.succeeded():
@@ -510,6 +606,8 @@ class EpisodeRollout:
             raise RuntimeError("the episode produced no steps")
         if benchmark_metrics is not None and "success" in benchmark_metrics and benchmark_metrics["success"] is not success:
             raise RuntimeError("the benchmark's own success differs from the success check")
+        if branch_step is None and success is not recording.success:
+            raise RuntimeError("the replay repeated every recorded action but not the recorded outcome: the simulator is not deterministic")
         termination = "horizon" if full_horizon else "success" if success else "horizon"
         pictures, picture_index, picture_error = camera_files(steps)
         files = {"trace.jsonl": trace_bytes(steps, key, success, termination, picture_index, picture_error)}
@@ -517,4 +615,10 @@ class EpisodeRollout:
         if benchmark_metrics is not None:
             files["benchmark_metrics.json"] = (json.dumps(benchmark_metrics, sort_keys=True, indent=2) + "\n").encode()
         shutil.rmtree(runtime_dir, ignore_errors=True)
-        return RolloutResult(success=success, steps=sum(item.action is not None for item in steps), files=files)
+        return RolloutResult(
+            success=success,
+            steps=sum(item.action is not None for item in steps),
+            files=files,
+            replay_files=replay_files(steps, tape, success),
+            branch_step=branch_step,
+        )

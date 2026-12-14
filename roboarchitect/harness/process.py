@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import signal
 import subprocess
@@ -9,13 +10,13 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from roboarchitect.inputs import CODE_ROOT
-from roboarchitect.messages import read_frame, write_frame
+from roboarchitect.messages import encode_message, read_frame, write_frame
 from roboarchitect.processes import register_process, unregister_process
 from roboarchitect.protocol import ActionSpec, Observation, StrictSchemaError
 
 from .api import StepEvent, StepRequest, StepResult
 from .memory import HarnessMemory
-from .tools import ToolEndpoint, Toolbox
+from .tools import MEMORY_CHANNEL, Corruption, ToolEndpoint, Toolbox
 
 
 START_TIMEOUT_S = 3600.0
@@ -52,6 +53,7 @@ def harness_environment(harness_python: Path, isolation_dir: Path, harness_dir: 
         "PATH": os.pathsep.join((str(harness_python.parent), "/usr/bin", "/bin")),
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONHASHSEED": "0",
         "PYTHONPATH": os.pathsep.join((str(harness_import_path(isolation_dir)), str(harness_dir))),
         "TMPDIR": str(isolation_dir / "tmp"),
         "XDG_CACHE_HOME": str(isolation_dir / "cache"),
@@ -109,6 +111,76 @@ class HarnessProcess:
         self._sequence = 0
         self._sessions: set[str] = set()
         self._toolbox: Toolbox | None = None
+        self._clear_replay()
+
+    def _clear_replay(self) -> None:
+        self.replaying = False
+        self.step_calls: list[dict[str, Any]] = []
+        self._expected: list[dict[str, Any]] = []
+        self._policy_state: Any = None
+        self._served_proposals = 0
+        self._restore = False
+
+    def replay(self) -> None:
+        """From the next step, answer the harness's calls from a recording for as long as it makes the recorded calls."""
+        self.replaying = True
+
+    def diverge(self) -> None:
+        """Leave the recording: every later call is live, and π0.5's session first takes the state it had at this point."""
+        if self.replaying:
+            self.replaying = False
+            self._expected = []
+            self._restore = True
+
+    def _restore_policy(self, toolbox: Toolbox, session_id: str) -> None:
+        self._restore = False
+        if self._policy_state is not None:
+            toolbox.restore_policy_state(session_id, self._policy_state)
+        elif self._served_proposals:
+            raise HarnessProcessError("the recording lacks the policy's session state, so the episode cannot continue from it")
+
+    def _relay(self, toolbox: Toolbox, request: Mapping[str, Any], session_id: str, request_id: str) -> dict[str, Any]:
+        """Answer one model or memory call: from the recording while the harness makes the recorded calls, otherwise
+        live. Memory is always live, since other episodes write it; a read that differs from the recording leaves it."""
+        capability, operation, payload = request["capability"], request["operation"], request["payload"]
+        call = {
+            "capability": capability,
+            "operation": operation,
+            "digest": hashlib.sha256(encode_message([capability, operation, payload])).hexdigest(),
+        }
+        expected = None
+        if self.replaying:
+            expected = self._expected.pop(0) if self._expected else None
+            if expected is None or any(expected[key] != value for key, value in call.items()):
+                self.diverge()
+                expected = None
+        state = None
+        if expected is not None and capability != MEMORY_CHANNEL:
+            response = expected["response"]
+            if capability == "vla":
+                state = expected["policy_state"]
+                self._served_proposals += 1
+                if response["ok"]:
+                    toolbox.note_served_proposal(response["result"]["values"])
+        else:
+            if capability == "vla" and self._restore:
+                self._restore_policy(toolbox, session_id)
+            try:
+                response = {"ok": True, "result": toolbox.dispatch_relay(capability, operation, payload, session_id, request_id), "error": None}
+            except Exception as exc:
+                response = {"ok": False, "result": None, "error": f"{type(exc).__name__}: {exc}"}
+            if capability == "vla":
+                try:
+                    state = toolbox.export_policy_state(session_id)
+                except Exception:
+                    state = None
+            if expected is not None and response != expected["response"]:
+                self.diverge()
+        if capability == "vla":
+            self._policy_state = state
+            call["policy_state"] = state
+        self.step_calls.append({**call, "response": response})
+        return response
 
     def start(self) -> None:
         if self._process is not None:
@@ -191,30 +263,8 @@ class HarnessProcess:
                     toolbox = self._toolbox
                     if toolbox is None:
                         raise HarnessProcessError("the model servers are not connected")
-                    try:
-                        relay_result = toolbox.dispatch_relay(
-                            response["capability"],
-                            response["operation"],
-                            response["payload"],
-                            session_id,
-                            request_id,
-                        )
-                        relay_response = {
-                            "type": "tool_response",
-                            "relay_id": response["relay_id"],
-                            "ok": True,
-                            "result": relay_result,
-                            "error": None,
-                        }
-                    except Exception as exc:
-                        relay_response = {
-                            "type": "tool_response",
-                            "relay_id": response["relay_id"],
-                            "ok": False,
-                            "result": None,
-                            "error": f"{type(exc).__name__}: {exc}",
-                        }
-                    write_frame(process.stdin.fileno(), relay_response)
+                    answer = self._relay(toolbox, response, session_id, request_id)
+                    write_frame(process.stdin.fileno(), {"type": "tool_response", "relay_id": response["relay_id"], **answer})
                     continue
                 break
         except Exception as exc:
@@ -231,7 +281,11 @@ class HarnessProcess:
             raise HarnessProcessError(str(error))
         return response["result"]
 
-    def act(self, observation: Observation, session_id: str, request_id: str) -> StepResult:
+    def act(
+        self, observation: Observation, session_id: str, request_id: str, expected: list[dict[str, Any]] | None = None
+    ) -> StepResult:
+        """One step. While replaying, `expected` holds the recorded calls of this step; afterwards step_calls holds
+        the calls made, with their answers, for the new recording."""
         if not isinstance(observation, Observation):
             raise StrictSchemaError("harness process: expected an Observation")
         if session_id not in self._sessions:
@@ -245,6 +299,11 @@ class HarnessProcess:
         toolbox = self._toolbox
         if toolbox is None:
             raise HarnessProcessError("the model servers are not connected")
+        self.step_calls = []
+        if self.replaying:
+            if expected is None:
+                raise HarnessProcessError("a replayed step needs its recorded calls")
+            self._expected = list(expected)
         toolbox.begin_step(observation.step_index, request.request_id, session_id)
         try:
             result = StepResult.from_mapping(
@@ -252,6 +311,8 @@ class HarnessProcess:
             )
         finally:
             toolbox.finish_step()
+        if self._expected:
+            self.diverge()
         if result.action.request_id != request.request_id or result.action.session_id != request.session_id:
             raise HarnessProcessError("the harness returned an action for another step")
         if result.action.start_step != observation.step_index:
@@ -264,13 +325,14 @@ class HarnessProcess:
             raise HarnessProcessError("the harness asked to execute more actions than this setup allows")
         return result
 
-    def reset(self, session_id: str, policy_reset: Mapping[str, Any]) -> None:
+    def reset(self, session_id: str, policy_reset: Mapping[str, Any], corruption: Corruption | None = None) -> None:
         if type(session_id) is not str or not session_id:
             raise StrictSchemaError("harness process: session_id must be a nonempty string")
         toolbox = self._toolbox
         if toolbox is None:
             raise HarnessProcessError("the model servers are not connected")
-        toolbox.reset_policy(session_id, policy_reset)
+        self._clear_replay()
+        toolbox.reset_policy(session_id, policy_reset, corruption)
         try:
             result = self._rpc("reset", {"session_id": session_id})
         except BaseException:
