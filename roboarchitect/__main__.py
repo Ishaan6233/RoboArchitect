@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from roboarchitect.coding_model import CodingModel
-from roboarchitect.evaluation import Evaluator, write_json
+from roboarchitect.evaluation import PROBE_EPISODES_PER_TASK, PROBES, Evaluator, write_json
 from roboarchitect.inputs import CODE_ROOT, Experiment, Paths, load_paths
 from roboarchitect.model_servers import POLICY_REPOSITORIES, ModelServers
 from roboarchitect.optimizer import HarnessOptimizer
@@ -81,13 +81,15 @@ def _prepare(folder: Path, experiment: Experiment, paths: Paths, args: argparse.
     write_json(target, snapshot)
 
 
-def _evaluator(experiment: Experiment, episodes: str, servers: ModelServers, paths: Paths, args: argparse.Namespace) -> Evaluator:
+def _evaluator(experiment: Experiment, episodes: str, servers: ModelServers, paths: Paths, args: argparse.Namespace, **options) -> Evaluator:
     return Evaluator(
         experiment,
         episodes,
         servers=servers,
         paths=paths,
         episodes_per_gpu=args.episodes_per_gpu,
+        replayable=episodes == "training",
+        **options,
     )
 
 
@@ -108,6 +110,10 @@ def command_evolve(args: argparse.Namespace) -> int:
             starting_harness=args.starting_harness,
             iterations=args.iterations,
             generalize_iterations=args.generalize_iterations,
+            probe_evaluators=[
+                _evaluator(experiment, "training", servers, paths, args, corruption=corruption, per_task=PROBE_EPISODES_PER_TASK)
+                for corruption in PROBES
+            ],
         )
         result = optimizer.optimize()
     json.dump(result, sys.stdout, sort_keys=True, indent=2)
@@ -157,8 +163,8 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--split", type=Path, required=True, help="a split file, such as splits/scenes/vlabench.json")
     evolve.add_argument("--starting-harness", type=Path, default=CODE_ROOT / "roboarchitect" / "starting_harness.py", help="the harness.py to start from; by default, one that passes the policy's actions through unchanged")
     evolve.add_argument("--coding-model", default="claude-opus-5", help="the coding model; gpt-* uses Codex, otherwise Claude Code")
-    evolve.add_argument("--iterations", type=_positive, default=5, help="the number of Stage-1 revisions; kept only if the score rises")
-    evolve.add_argument("--generalize-iterations", type=_non_negative, default=0, help="additional Stage-2 revisions that audit assumptions; kept at or above the fixed Stage-1 score floor (default: 0)")
+    evolve.add_argument("--iterations", type=_positive, default=5, help="the number of Stage-1 revisions; kept only if better on clean episodes or corrupted-policy probes and worse on neither")
+    evolve.add_argument("--generalize-iterations", type=_non_negative, default=0, help="additional Stage-2 revisions that audit assumptions; kept unless worse than the harness revised or the Stage-1 harness (default: 0)")
     evaluate.add_argument("--harness", type=Path, required=True, help="the harness.py to evaluate")
     evaluate.add_argument("--episodes", choices=("training", "held_out"), default="held_out", help="the episodes to evaluate on")
     for command in (evolve, evaluate):

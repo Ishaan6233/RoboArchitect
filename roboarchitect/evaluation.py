@@ -13,6 +13,8 @@ from typing import Any, Mapping
 
 from roboarchitect.episode import EpisodeRollout, HarnessProcessPool, RolloutResult
 from roboarchitect.harness import HarnessMemory
+from roboarchitect.harness.tools import CORRUPTION_MODES, Corruption
+from roboarchitect.paired import MAX_CONTINUATIONS
 from roboarchitect.inputs import Experiment, Paths, Setup
 from roboarchitect.model_servers import ModelServers
 from roboarchitect.protocol import StrictSchemaError
@@ -30,6 +32,12 @@ from benchmarks.metrics import compute_metric, episode_outcome
 
 
 MAX_ERRORED_EPISODE_FRACTION = 0.5
+REPLAY = "replay"
+# The corrupted-policy probes every training evaluation adds: each fault on the first episode of each task.
+PROBES = tuple(Corruption(mode, onset, 40) for mode in CORRUPTION_MODES for onset in (40, 140))
+PROBE_EPISODES_PER_TASK = 1
+CONTINUATIONS = "continuations"
+PAIRED = "paired.json"
 
 
 def _atomic_write(path: Path, payload: bytes) -> None:
@@ -116,11 +124,24 @@ class Evaluator:
         servers: ModelServers,
         paths: Paths,
         episodes_per_gpu: int,
+        corruption: Corruption | None = None,
+        per_task: int | None = None,
+        replayable: bool = True,
     ) -> None:
+        """`corruption` puts a fixed fault into every policy proposal; `per_task` keeps the first episodes of each
+        task only; `replayable` records each episode so that a revision can replay it."""
         if episodes_per_gpu < 1:
             raise StrictSchemaError("episodes_per_gpu must be at least 1")
         self.setups = dict(experiment.setups)
         self.episodes = experiment.split[episodes]
+        if per_task is not None:
+            kept: dict[str, list[EpisodeKey]] = {}
+            for key in self.episodes.episodes:
+                if len(kept.setdefault(key.task_id, [])) < per_task:
+                    kept[key.task_id].append(key)
+            self.episodes = type(self.episodes)(self.episodes.name, tuple(key for keys in kept.values() for key in keys))
+        self.corruption = corruption
+        self.replayable = replayable
         self.metric = experiment.metric
         self.scenes = experiment.scenes
         self.servers = servers
@@ -136,6 +157,18 @@ class Evaluator:
         if unknown:
             raise StrictSchemaError(f"{output / 'episodes'} holds an episode outside this list: {sorted(unknown)[0]}")
         return tuple(_check_episode_folder(folders[name], key) for name, key in by_name.items() if name in folders)
+
+    def _record_replay(self, output: Path, staging: Path, key: EpisodeKey, result: RolloutResult | None) -> None:
+        """The episode's tape and lossless videos, and where it left the recording it replayed; error: None."""
+        folder = staging / f"{key.folder_name()}.replay"
+        folder.mkdir(parents=True, exist_ok=False)
+        for name, payload in sorted(({} if result is None or not self.replayable else result.replay_files).items()):
+            (folder / name).write_bytes(payload)
+        write_json(folder / "branch.json", {"branch_step": 0 if result is None else result.branch_step, "error": result is None})
+        target = output / REPLAY / key.folder_name()
+        shutil.rmtree(target, ignore_errors=True)
+        target.parent.mkdir(exist_ok=True)
+        os.rename(folder, target)
 
     def _record(self, output: Path, staging: Path, key: EpisodeKey, result: RolloutResult, started_ns: int) -> None:
         manifest = EpisodeManifest(
@@ -171,9 +204,10 @@ class Evaluator:
         (folder / "episode.json").write_bytes(canonical_json_bytes(manifest.to_mapping()))
         os.rename(folder, output / "episodes" / key.folder_name())
 
-    def _rollouts(self, harness_dir: Path, scratch: Path, memory: HarnessMemory, output: Path):
+    def _rollouts(self, harness_dir: Path, scratch: Path, memory: HarnessMemory, output: Path | None):
         plan = self.servers.plan((harness_dir / "harness.py").read_text(encoding="utf-8"))
-        _atomic_write(output / "server_plan.json", canonical_json_bytes(plan.to_mapping()))
+        if output is not None:
+            _atomic_write(output / "server_plan.json", canonical_json_bytes(plan.to_mapping()))
         gpu_ids = self.servers.gpu_ids
         gpu_assignments = {key.folder_name(): gpu_ids[index % len(gpu_ids)] for index, key in enumerate(self.episodes.episodes)}
         harness_pool = HarnessProcessPool(scratch / "harness_pool")
@@ -190,14 +224,77 @@ class Evaluator:
                 harness_pool=harness_pool,
                 memory=memory,
                 pool_tag=self.spec_tags[suite],
+                corruption=self.corruption,
             )
             for suite, setup in self.setups.items()
         }
         return rollouts, harness_pool
 
-    def evaluate(self, harness_dir: Path, output: Path) -> EvaluationResult:
+    def _run(self, harness_dir: Path, scratch: Path, memory: HarnessMemory, jobs: dict[EpisodeKey, Any], output: Path | None = None) -> dict[EpisodeKey, RolloutResult | None]:
+        """Play `jobs`, each episode with its own (reference, branch_at) arguments; an episode that fails gives None."""
+        if not jobs:
+            return {}
+        rollouts, harness_pool = self._rollouts(harness_dir, scratch, memory, output)
+
+        def play(key: EpisodeKey) -> RolloutResult | None:
+            try:
+                return rollouts[self.suite_of[key.folder_name()]](key, *jobs[key])
+            except Exception:
+                return None
+
+        try:
+            with ThreadPoolExecutor(max_workers=self.parallel_episodes) as executor:
+                futures = {executor.submit(play, key): key for key in jobs}
+                return {futures[future]: future.result() for future in as_completed(futures)}
+        finally:
+            harness_pool.close_all()
+
+    def _continue(self, harness_dir: Path, output: Path, reference: Path, scratch: Path, memory: HarnessMemory) -> None:
+        """Repeat the episodes that left the reference's recording, from where they left it, for the revision and for
+        the reference harness alike, so that each such episode's difference averages over run-to-run noise. Up to
+        about one evaluation's worth of episodes goes to these repeats. Writes paired.json."""
+        branches = {key: load_json(output / REPLAY / key.folder_name() / "branch.json") for key in self.episodes.episodes}
+        branched = [key for key, value in branches.items() if value["branch_step"] is not None]
+        repeats = min(MAX_CONTINUATIONS, max(1, len(self.episodes.episodes) // max(1, len(branched))))
+        manifests = {item.key: item for item in self._load_manifests(output)}
+        recorded = {
+            key: EpisodeManifest.from_mapping(load_json(reference / "episodes" / key.folder_name() / "episode.json")).success is True
+            for key in self.episodes.episodes
+        }
+        sides = {"revision": harness_dir, "reference": output / CONTINUATIONS / "reference_harness"}
+        if repeats > 1 and branched:
+            _keep_harness_copy(sides["reference"], reference)
+            reference_memory = HarnessMemory(output / CONTINUATIONS / "reference_memory.json")
+            for side, side_dir in sides.items():
+                for index in range(1, repeats):
+                    folder = output / CONTINUATIONS / f"{side}-{index}"
+                    jobs = {
+                        key: (reference / REPLAY / key.folder_name(), None if side == "revision" else branches[key]["branch_step"])
+                        for key in branched
+                        if not (folder / f"{key.folder_name()}.json").is_file()
+                    }
+                    for key, result in self._run(side_dir, scratch / side, memory if side == "revision" else reference_memory, jobs).items():
+                        write_json(folder / f"{key.folder_name()}.json", {"success": bool(result is not None and result.success)})
+            reference_memory.flush()
+        episodes = {}
+        for key in self.episodes.episodes:
+            name = key.folder_name()
+            revision = [manifests[key].success is True]
+            reference_runs = [recorded[key]]
+            if branches[key]["branch_step"] is not None:
+                for index in range(1, repeats):
+                    revision.append(load_json(output / CONTINUATIONS / f"revision-{index}" / f"{name}.json")["success"])
+                    reference_runs.append(load_json(output / CONTINUATIONS / f"reference-{index}" / f"{name}.json")["success"])
+            episodes[name] = {"branch_step": branches[key]["branch_step"], "revision": revision, "reference": reference_runs}
+        write_json(output / PAIRED, {"reference": str(reference), "repeats": repeats, "episodes": episodes})
+
+    def evaluate(self, harness_dir: Path, output: Path, reference: Path | None = None) -> EvaluationResult:
+        """Evaluate a harness. With `reference`, the folder of an earlier evaluation of these episodes, replay its
+        recordings first: an episode the revision plays exactly as recorded keeps its recorded outcome, and one it
+        plays differently continues live from the first difference. paired.json then holds both harnesses' outcomes."""
         harness_dir = Path(harness_dir).resolve()
         output = Path(output).resolve()
+        reference = None if reference is None else Path(reference).resolve()
         if (output / "result.json").is_file():
             return EvaluationResult.load(output / "result.json")
         (output / "episodes").mkdir(parents=True, exist_ok=True)
@@ -219,12 +316,15 @@ class Evaluator:
 
         def play(key: EpisodeKey) -> int:
             started = time.time_ns()
+            recording = None if reference is None else reference / REPLAY / key.folder_name()
             try:
-                result = rollouts[self.suite_of[key.folder_name()]](key)
+                result = rollouts[self.suite_of[key.folder_name()]](key, recording)
+                self._record_replay(output, staging, key, result)
                 self._record(output, staging, key, result, started)
                 return 0
             except Exception as exc:
                 try:
+                    self._record_replay(output, staging, key, None)
                     self._record_error(output, staging, key, exc, started)
                 except Exception:
                     return 2
@@ -246,6 +346,12 @@ class Evaluator:
             shutil.rmtree(scratch, ignore_errors=True)
         if unrecordable:
             raise RuntimeError(f"{unrecordable} episodes failed and their failure could not be recorded")
+        if reference is not None:
+            try:
+                self._continue(harness_dir, output, reference, scratch, memory)
+            finally:
+                memory.flush()
+                shutil.rmtree(scratch, ignore_errors=True)
         manifests = self._load_manifests(output)
         if len(manifests) != len(self.episodes.episodes):
             raise RuntimeError("the evaluation is incomplete")

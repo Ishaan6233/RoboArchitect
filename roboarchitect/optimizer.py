@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 import shutil
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from roboarchitect.coding_model import CodingModel
-from roboarchitect.evaluation import EvaluationResult, Evaluator, write_json
+from roboarchitect.evaluation import PAIRED, REPLAY, EvaluationResult, Evaluator, write_json
+from roboarchitect.paired import compare, differences, summed
 from roboarchitect.protocol import StrictSchemaError
 from roboarchitect.records import HELD_OUT_SCENES, held_out_scene_digests
 from roboarchitect.prompt import revision_prompt
@@ -38,27 +38,15 @@ def _harness_files(root: Path) -> dict[str, bytes]:
     return result
 
 
-def decision(best: float, revision: float, score_to_keep: float | None = None) -> dict[str, Any]:
-    """Stage 1 keeps a revision that scores higher than the best; Stage 2
-    (generalize) keeps one that does not drop below `score_to_keep`."""
-    if not math.isfinite(best) or not math.isfinite(revision):
-        raise StrictSchemaError("scores must be finite")
-    result = {
-        "accepted": revision > best if score_to_keep is None else revision >= score_to_keep,
-        "best_score": float(best),
-        "revision_score": float(revision),
-        "change": float(revision) - float(best),
-    }
-    if score_to_keep is not None:
-        result.update(stage="generalize", score_to_keep=float(score_to_keep))
-    return result
-
-
-def score_to_keep(result: EvaluationResult) -> float:
-    """The Stage-1 score less one standard error of it: a generalizing change
-    may not do measurably worse than the Stage-1 harness on these episodes."""
-    p = min(max(result.score.value, 0.0), 1.0)
-    return result.score.value - math.sqrt(p * (1.0 - p) / max(len(result.outcomes), 1))
+def decision(generalize: bool, clean: Mapping[str, Any], probes: Mapping[str, Any], since_stage1: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+    """Master keeps a revision that is better on the clean episodes and not worse on the corrupted-policy probes, or
+    better on the probes and not worse on the clean episodes. Generalize keeps one that is worse on neither, against
+    the harness it revises and, summed over the revisions kept since Stage 1, against the Stage-1 harness."""
+    if generalize:
+        accepted = not any(item["worse"] for item in (clean, probes, *since_stage1))
+    else:
+        accepted = (clean["better"] and not probes["worse"]) or (probes["better"] and not clean["worse"])
+    return {"accepted": bool(accepted), "stage": "generalize" if generalize else "master"}
 
 
 class HarnessOptimizer:
@@ -73,6 +61,7 @@ class HarnessOptimizer:
         starting_harness: Path,
         iterations: int,
         generalize_iterations: int = 0,
+        probe_evaluators: Sequence[Evaluator] = (),
     ) -> None:
         self.experiment_dir = Path(experiment_dir).resolve()
         self.evaluator = evaluator
@@ -82,6 +71,7 @@ class HarnessOptimizer:
         self.starting_harness = Path(starting_harness).resolve()
         self.iterations = iterations
         self.generalize_iterations = generalize_iterations
+        self.probe_evaluators = tuple(probe_evaluators)
 
     @property
     def state_path(self) -> Path:
@@ -125,6 +115,60 @@ class HarnessOptimizer:
         write_json(folder / "result.json", result.to_mapping())
         return result, time.monotonic() - started
 
+    def _evaluations(self, folder: Path) -> list[tuple[Evaluator, Path]]:
+        """The clean training evaluation, then one per corrupted-policy probe."""
+        return [(self.evaluator, folder / "evaluation")] + [
+            (probe, folder / "probes" / probe.corruption.name) for probe in self.probe_evaluators
+        ]
+
+    def _evaluate_training(self, harness_dir: Path, folder: Path, reference: Path | None) -> tuple[EvaluationResult, float]:
+        """Clean episodes and probes; against `reference`, an earlier iteration's folder, by replaying its recordings."""
+        started = time.monotonic()
+        results = [
+            evaluator.evaluate(harness_dir, output, None if reference is None else reference / output.relative_to(folder))
+            for evaluator, output in self._evaluations(folder)
+        ]
+        write_json(folder / "result.json", results[0].to_mapping())
+        return results[0], time.monotonic() - started
+
+    def _comparisons(self, folder: Path) -> tuple[dict[str, float], dict[str, float]]:
+        """Per-episode differences from the reference, clean and probes."""
+        clean = differences(_load_json(folder / "evaluation" / PAIRED))
+        probes: dict[str, float] = {}
+        for probe in self.probe_evaluators:
+            name = probe.corruption.name
+            probes.update(differences(_load_json(folder / "probes" / name / PAIRED), f"{name}/"))
+        return clean, probes
+
+    def _drop_recordings(self, folder: Path) -> None:
+        """Recordings are kept for the current best harness only: no later revision replays any other."""
+        for _, output in self._evaluations(folder):
+            shutil.rmtree(output / REPLAY, ignore_errors=True)
+
+    def _decide(self, state: Mapping[str, Any], staging: Path) -> dict[str, Any]:
+        clean, probes = self._comparisons(staging)
+        counts = (len(self.evaluator.episodes.episodes), sum(len(probe.episodes.episodes) for probe in self.probe_evaluators))
+        since_stage1 = []
+        if "stage1" in state:
+            kept = [
+                _load_json(folder / "decision.json")
+                for folder in sorted((self.experiment_dir / "iterations").glob("[0-9]*"))
+                if int(folder.name) > self.iterations and _load_json(folder / "decision.json")["accepted"]
+            ]
+            since_stage1 = [
+                compare(summed(*(item["clean_differences"] for item in kept), clean), counts[0]),
+                compare(summed(*(item["probe_differences"] for item in kept), probes), counts[1]),
+            ]
+        outcome = decision("stage1" in state, compare(clean, counts[0]), compare(probes, counts[1]), since_stage1)
+        return {
+            **outcome,
+            "clean": compare(clean, counts[0]),
+            "probes": compare(probes, counts[1]),
+            **({"since_stage1": {"clean": since_stage1[0], "probes": since_stage1[1]}} if since_stage1 else {}),
+            "clean_differences": clean,
+            "probe_differences": probes,
+        }
+
     def _starting_harness(self) -> dict[str, Any]:
         staging = self.experiment_dir / "iterations" / ".0000-staging"
         if not (staging / "harness" / HARNESS_FILE).is_file():
@@ -134,7 +178,7 @@ class HarnessOptimizer:
         _harness_files(staging / "harness")
         self._progress("iteration 0000: evaluating the starting harness ...")
         try:
-            result, seconds = self._evaluate(self.evaluator, staging / "harness", staging)
+            result, seconds = self._evaluate_training(staging / "harness", staging, None)
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
@@ -154,7 +198,7 @@ class HarnessOptimizer:
     def _feedback(self, state: Mapping[str, Any], index: int, staging: Path) -> None:
         best = self.experiment_dir / state["best"]
         previous = self.experiment_dir / "iterations" / f"{index - 1:04d}"
-        rejected = index > 1 and previous != best and (previous / "result.json").is_file()
+        rejected = index > 1 and previous != best and (previous / "decision.json").is_file()
         best_memory = best / "evaluation" / "memory.json"
         rejected_memory = previous / "evaluation" / "memory.json"
         write_json(
@@ -162,13 +206,15 @@ class HarnessOptimizer:
             {
                 "iteration": index,
                 "stage": "generalize" if "stage1" in state else "master",
-                **({"score_to_keep": state["stage1"]["score_to_keep"]} if "stage1" in state else {}),
                 "metric": self.evaluator.metric,
                 "current_harness_score": self._best_result(state).score.value,
                 "current_harness_recordings": str(best / "evaluation" / "episodes"),
                 "current_harness_memory": str(best_memory) if best_memory.is_file() else None,
                 "rejected_revision_score": EvaluationResult.load(previous / "result.json").score.value if rejected else None,
                 "rejected_revision_recordings": str(previous / "evaluation" / "episodes") if rejected else None,
+                "rejected_revision_comparison": {
+                    key: value for key, value in _load_json(previous / "decision.json").items() if not key.endswith("_differences")
+                } if rejected else None,
                 "rejected_revision_memory": str(rejected_memory) if rejected and rejected_memory.is_file() else None,
             },
         )
@@ -220,12 +266,16 @@ class HarnessOptimizer:
                 self._progress(f"iteration {index:04d}: revised; moved {kept} extra file(s) from the harness folder to workspace/; evaluating ...")
             if _harness_files(staging / "harness") == _harness_files(best / "harness"):
                 raise StrictSchemaError("the revision did not change harness.py")
-            result, seconds = self._evaluate(self.evaluator, staging / "harness", staging)
+            result, seconds = self._evaluate_training(staging / "harness", staging, best)
             best_score = self._best_result(state).score.value
-            outcome = decision(best_score, result.score.value, state["stage1"]["score_to_keep"] if "stage1" in state else None)
+            outcome = self._decide(state, staging)
+            outcome.update(best_score=best_score, revision_score=result.score.value)
             write_json(staging / "decision.json", outcome)
-            versus = f"score to keep {outcome['score_to_keep']:.4f}" if "score_to_keep" in outcome else f"best {best_score:.4f}"
-            self._progress(f"iteration {index:04d}: {result.score.metric}={result.score.value:.4f} vs {versus} -> {'accepted' if outcome['accepted'] else 'rejected'} ({seconds:.0f}s)" + self._warning(result))
+            summary = "; ".join(
+                f"{label}: better on {item['better_on']}, worse on {item['worse_on']} of {item['played_differently']} played differently, change {item['change']:+.4f} (p better {item['p_better']:.3f}, p worse {item['p_worse']:.3f})"
+                for label, item in (("clean", outcome["clean"]), ("probes", outcome["probes"]))
+            )
+            self._progress(f"iteration {index:04d}: {result.score.metric}={result.score.value:.4f} vs best {best_score:.4f}; {summary} -> {'accepted' if outcome['accepted'] else 'rejected'} ({seconds:.0f}s)" + self._warning(result))
             self._score_row(
                 index, f"{result.score.value:.6f}", f"{best_score:.6f}",
                 outcome["accepted"], result.errored_episodes, f"{seconds:.0f}",
@@ -234,6 +284,8 @@ class HarnessOptimizer:
             state = dict(state, next_iteration=index + 1)
             if outcome["accepted"]:
                 state["best"] = f"iterations/{index:04d}"
+            self._write_state(state)
+            self._drop_recordings(best if outcome["accepted"] else self.experiment_dir / "iterations" / f"{index:04d}")
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception as exc:
@@ -249,8 +301,8 @@ class HarnessOptimizer:
         if state["next_iteration"] <= self.iterations or "stage1" in state:
             return state
         result = self._best_result(state)
-        stage1 = {"from": state["best"], "score": result.score.value, "score_to_keep": score_to_keep(result)}
-        self._progress(f"stage 2 (generalize): from {stage1['from']} ({result.score.value:.4f}); a revision is kept at {stage1['score_to_keep']:.4f} or above")
+        stage1 = {"from": state["best"], "score": result.score.value}
+        self._progress(f"stage 2 (generalize): from {stage1['from']} ({result.score.value:.4f}); a revision is kept unless it is worse, on clean episodes or probes, than the harness it revises or than this one")
         return dict(state, stage1=stage1)
 
     def _resume_state(self) -> dict[str, Any] | None:

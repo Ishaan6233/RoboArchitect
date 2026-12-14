@@ -23,16 +23,32 @@ class Result:
         return cls(json.loads(Path(path).read_text())["value"])
 
 
+def harness_score(harness_file, pattern):
+    found = re.findall(pattern + r"=([\d.]+)", Path(harness_file).read_text())
+    return float(found[-1]) if found else .5
+
+
 class Evaluator:
+    """Episode i succeeds when i < 100 * score: a revision that differs from its reference plays exactly the
+    episodes between the two scores differently, and wins or loses all of them."""
     metric = "m"
 
-    def __init__(self, offset=0.):
-        self.offset, self.scores = offset, []
+    def __init__(self, offset=0., pattern="score", corruption=None):
+        self.offset, self.scores, self.pattern, self.corruption = offset, [], pattern, corruption
         self.episodes = SimpleNamespace(episodes=())
 
-    def evaluate(self, harness, folder):
-        value = float(re.findall(r"score=([\d.]+)", (Path(harness) / "harness.py").read_text())[-1])
+    def evaluate(self, harness, folder, reference=None):
+        value = harness_score(Path(harness) / "harness.py", self.pattern)
         self.scores.append(value)
+        if reference is not None:
+            iteration = next(path for path in Path(reference).parents if (path / "harness").is_dir())
+            before = harness_score(iteration / "harness" / "harness.py", self.pattern)
+            episodes = {}
+            for index in range(100):
+                revision, recorded = index < round(100 * value), index < round(100 * before)
+                episodes[f"e{index}"] = {"branch_step": None if revision == recorded else 3, "revision": [revision], "reference": [recorded]}
+            Path(folder).mkdir(parents=True, exist_ok=True)
+            (Path(folder) / "paired.json").write_text(json.dumps({"episodes": episodes}))
         return Result(value - self.offset)
 
 
@@ -46,7 +62,8 @@ class Coder:
         self.feedback.append(json.loads((harness.parent / "feedback.json").read_text()))
         path = harness / "harness.py"
         self.parents.append(float(re.findall(r"score=([\d.]+)", path.read_text())[-1]))
-        path.write_text(path.read_text() + f"# score={self.scores.pop(0)}\n")
+        clean, probe = (lambda value: value if isinstance(value, tuple) else (value, None))(self.scores.pop(0))
+        path.write_text(path.read_text() + f"# score={clean}\n" + ("" if probe is None else f"# probe={probe}\n"))
 
 
 class GeneralizeStageTests(unittest.TestCase):
@@ -61,23 +78,53 @@ class GeneralizeStageTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_optimizer(self, scores, *, iterations=2, generalize_iterations=0):
+    def run_optimizer(self, scores, *, iterations=2, generalize_iterations=0, probes=()):
         self.coder = Coder(scores)
         return optimizer.HarnessOptimizer(
             experiment_dir=self.root / "run", evaluator=self.evaluator,
             held_out_evaluator=self.held_out, coding_model=self.coder,
             facts="", starting_harness=self.start, iterations=iterations,
-            generalize_iterations=generalize_iterations,
+            generalize_iterations=generalize_iterations, probe_evaluators=probes,
         )
 
-    def test_original_decision_and_score_floor(self):
-        self.assertTrue(optimizer.decision(.95, .94, .94)["accepted"])
-        self.assertFalse(optimizer.decision(.95, .939, .94)["accepted"])
-        self.assertFalse(optimizer.decision(.95, .95)["accepted"])
-        result = SimpleNamespace(score=SimpleNamespace(value=.9), outcomes=[0] * 100)
-        self.assertAlmostEqual(optimizer.score_to_keep(result), .9 - .03)
-        result.score.value = 1.
-        self.assertEqual(optimizer.score_to_keep(result), 1.)
+    def test_decision_rules(self):
+        better = {"better": True, "worse": False}
+        same = {"better": False, "worse": False}
+        worse = {"better": False, "worse": True}
+        self.assertTrue(optimizer.decision(False, better, same)["accepted"])
+        self.assertTrue(optimizer.decision(False, same, better)["accepted"])
+        self.assertFalse(optimizer.decision(False, better, worse)["accepted"])
+        self.assertFalse(optimizer.decision(False, same, same)["accepted"])
+        self.assertTrue(optimizer.decision(True, same, same, [same, same])["accepted"])
+        self.assertFalse(optimizer.decision(True, same, same, [worse, same])["accepted"])
+        self.assertFalse(optimizer.decision(True, same, worse)["accepted"])
+
+    def test_paired_statistics(self):
+        from roboarchitect import paired
+        self.assertEqual(paired.sign_flip([1., 1., 1., 1., 1.]), (1 / 32, 1.))
+        self.assertEqual(paired.sign_flip([0., 0.]), (1., 1.))
+        self.assertAlmostEqual(paired.sign_flip([1., -1.])[0], .75)
+        self.assertLess(paired.sign_flip([1.] * 30 + [-1.] * 5)[0], .001)  # sampled above the exact limit
+        result = paired.compare({"a": 1., "b": 1., "c": 1., "d": 1.}, 100)
+        self.assertEqual((result["better_on"], result["worse_on"], result["change"], result["better"]), (4, 0, .04, True))
+        self.assertEqual(paired.summed({"a": 1., "b": -.5}, {"a": -1., "c": 1.}), {"a": 0., "b": -.5, "c": 1.})
+        record = {"episodes": {"x": {"branch_step": None, "revision": [True], "reference": [True]},
+                               "y": {"branch_step": 7, "revision": [True, False], "reference": [False, False, False]}}}
+        self.assertEqual(paired.differences(record, "p/"), {"p/y": .5})
+
+    def test_probe_gain_is_kept_when_clean_ties(self):
+        probe = Evaluator(pattern="probe", corruption=SimpleNamespace(name="frozen-40"))
+        result = self.run_optimizer([(.90, .80), (.90, .70)], probes=[probe]).optimize()
+        self.assertEqual(result["state"]["best"], "iterations/0001")
+        decision = json.loads((self.root / "run/iterations/0001/decision.json").read_text())
+        self.assertEqual((decision["clean"]["played_differently"], decision["probes"]["better_on"]), (0, 30))
+        self.assertTrue(json.loads((self.root / "run/iterations/0002/decision.json").read_text())["probes"]["worse"])
+
+    def test_generalize_drift_is_bounded_since_stage_one(self):
+        result = self.run_optimizer([.95, .94, .93, .92, .91], iterations=1, generalize_iterations=4).optimize()
+        accepted = [json.loads((self.root / f"run/iterations/{i:04d}/decision.json").read_text())["accepted"] for i in range(1, 6)]
+        self.assertEqual(accepted, [True, True, True, False, False])
+        self.assertEqual(result["state"]["best"], "iterations/0003")
 
     def test_original_two_stage_run(self):
         run = self.run_optimizer([.95, .93, .945, .90], generalize_iterations=2)
@@ -88,8 +135,8 @@ class GeneralizeStageTests(unittest.TestCase):
         stage1 = json.loads((self.root / "run/final/final.json").read_text())["stage1"]
         self.assertEqual(stage1["from"], "iterations/0001")
         self.assertEqual(self.coder.feedback[2]["stage"], "generalize")
-        self.assertEqual(self.coder.feedback[2]["score_to_keep"], stage1["score_to_keep"])
-        self.assertEqual(self.coder.feedback[3]["score_to_keep"], stage1["score_to_keep"])
+        self.assertEqual(self.coder.feedback[2]["rejected_revision_comparison"]["clean"]["worse_on"], 2)
+        self.assertNotIn("clean_differences", self.coder.feedback[2]["rejected_revision_comparison"])
         self.assertAlmostEqual(result["held_out"]["stage1_harness"], .85)
         self.assertAlmostEqual(result["held_out"]["final_harness"], .845)
         self.assertAlmostEqual(result["held_out"]["generalize_change"], -.005)
@@ -106,7 +153,7 @@ class GeneralizeStageTests(unittest.TestCase):
         self.assertEqual(result["state"]["best"], "iterations/0002")
         decision = json.loads((self.root / "run/iterations/0002/decision.json").read_text())
         self.assertEqual(decision["stage"], "generalize")
-        self.assertEqual(decision["change"], 0.)
+        self.assertEqual(decision["clean"]["change"], 0.)
 
     def test_rejected_generalization_preserves_stage_one(self):
         result = self.run_optimizer([.95, .90], iterations=1, generalize_iterations=1).optimize()
