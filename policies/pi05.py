@@ -17,6 +17,7 @@ class LiberoAdapter(Adapter):
 
 class Pi05(PolicyServer):
     ADAPTERS = {"libero": LiberoAdapter}
+    SESSION_STATE_COMPLETE = True
 
     def __init__(self, checkpoint: str, repository: Path | None) -> None:
         super().__init__()

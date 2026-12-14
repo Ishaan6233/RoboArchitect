@@ -174,8 +174,13 @@ class Session:
         self.last_response: dict[str, Any] | None = None
 
 
+SESSION_STATE = ("episode_id", "call_index", "native", "values", "index", "pending", "pending_step", "last_request_id", "last_response")
+
+
 class PolicyServer:
     ADAPTERS: dict[str, type[Adapter]] = {}
+    # True only where SESSION_STATE is everything a session holds: replay restores it to continue an episode exactly.
+    SESSION_STATE_COMPLETE = False
 
     def __init__(self) -> None:
         self.sessions: dict[str, Session] = {}
@@ -205,6 +210,28 @@ class PolicyServer:
             self.end_session(session_id)
             self.sessions.pop(session_id, None)
         return {"closed": True}
+
+    def _session(self, session_id: str) -> Session:
+        if not self.SESSION_STATE_COMPLETE:
+            raise StrictSchemaError(f"{type(self).__name__} keeps session state that cannot be saved")
+        session = self.sessions.get(session_id)
+        if session is None:
+            raise StrictSchemaError("policy session must be reset first")
+        return session
+
+    def export_session(self, payload: Any, session_id: str, request_id: str) -> dict[str, Any]:
+        fields(payload, set(), path="export_session")
+        with self.lock:
+            session = self._session(session_id)
+            return {name: getattr(session, name) for name in SESSION_STATE}
+
+    def restore_session(self, payload: Any, session_id: str, request_id: str) -> dict[str, bool]:
+        obj = fields(payload, set(SESSION_STATE), path="restore_session")
+        with self.lock:
+            session = self._session(session_id)
+            for name in SESSION_STATE:
+                setattr(session, name, obj[name])
+        return {"restored": True}
 
     def act(self, payload: Any, session_id: str, request_id: str) -> Mapping[str, Any]:
         request = VLARequest.from_mapping(payload)

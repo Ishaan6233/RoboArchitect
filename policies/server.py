@@ -30,7 +30,10 @@ def main(argv: list[str] | None = None) -> int:
     module_name, class_name = SERVERS[args.policy].split(":")
     policy = getattr(importlib.import_module(module_name), class_name)(args.checkpoint, args.repository)
     policy.warm_up()
-    methods = serialize_methods({"act": policy.act, "reset": policy.reset, "close_session": policy.close_session})
+    methods = serialize_methods({
+        "act": policy.act, "reset": policy.reset, "close_session": policy.close_session,
+        "export_session": policy.export_session, "restore_session": policy.restore_session,
+    })
     server = ModelServer(ServerIdentity.from_mapping(args.identity), methods, port_file=args.port_file)
     try:
         server.serve_forever()
