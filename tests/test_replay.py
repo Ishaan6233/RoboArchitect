@@ -11,7 +11,6 @@ import numpy as np
 
 from policies.common import LIBERO_DELTA_ACTION_SPEC, Adapter, PolicyServer
 from roboarchitect.harness import HarnessMemory, HarnessProcess, HarnessProcessConfig, ToolEndpoint
-from roboarchitect.harness.tools import Corruption
 from roboarchitect.messages import ModelServer, ServerIdentity, encode_message, serialize_methods
 from roboarchitect.protocol import CameraObservation, Observation, RobotProprioception, RobotStateSpec, RobotStateVector
 
@@ -72,9 +71,9 @@ def observation(session: str, step: int, position: np.ndarray) -> Observation:
                        RobotProprioception((RobotStateVector(pose, values),)))
 
 
-def play(process: HarnessProcess, session: str, recording=None, corruption=None):
+def play(process: HarnessProcess, session: str, recording=None):
     """The episode loop of EpisodeRollout, on the toy world: returns the tape, the actions and the branch step."""
-    process.reset(session, {"policy_seed": 3, "adapter": "libero", "task": "toy"}, corruption)
+    process.reset(session, {"policy_seed": 3, "adapter": "libero", "task": "toy"})
     if recording is not None:
         process.replay()
     position, tape, actions, branch = np.zeros(3), [], [], None if recording is not None else 0
@@ -147,32 +146,6 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(branch, 15)
         np.testing.assert_array_equal(refreshed[:15], actions[:15])
         self.assertFalse(np.array_equal(refreshed[15], actions[15]))
-
-    def test_probe_fault_holds_across_the_branch(self):
-        frozen = Corruption("frozen", 5, 10)
-        tape, actions, _ = play(self.process(), "d", corruption=frozen)
-        np.testing.assert_array_equal(actions[5:15], np.repeat(actions[5:6], 10, axis=0))
-        self.assertFalse(np.array_equal(actions[15], actions[5]))
-        _, nudged, branch = play(self.process(nudge=8), "d", tape, corruption=frozen)
-        self.assertEqual(branch, 8)
-        np.testing.assert_array_equal(nudged[9:15], np.repeat(actions[5:6], 6, axis=0))
-
-    def test_faults(self):
-        from roboarchitect.harness.tools import Toolbox
-        from roboarchitect.protocol import ActionChunk
-
-        chunk = ActionChunk("r", "s", 0, LIBERO_DELTA_ACTION_SPEC, np.array([[0.2, -0.4, 0.6, 0.1, 0.0, -0.1, 1.0]], np.float32), 1)
-        box = Toolbox({}, self.memory)
-        for mode, check in {
-            "reversed": lambda v: np.testing.assert_allclose(v, [[-0.2, 0.4, -0.6, -0.1, 0.0, 0.1, 1.0]]),
-            "dropout": lambda v: np.testing.assert_array_equal(v, [[0, 0, 0, 0, 0, 0, 1.0]]),
-            "noise": lambda v: (self.assertEqual(v[0, 6], 1.0), self.assertTrue(np.all(np.abs(v) <= 1.0)), self.assertFalse(np.allclose(v[0, :6], chunk.values[0, :6]))),
-        }.items():
-            box.reset_policy("s", {"policy_seed": 1}, Corruption(mode, 0, 5))
-            box.begin_step(2, "r", "s")
-            check(box._corrupt(chunk).values)
-        box.begin_step(5, "r", "s")
-        self.assertIs(box._corrupt(chunk), chunk)  # after the window
 
 
 if __name__ == "__main__":

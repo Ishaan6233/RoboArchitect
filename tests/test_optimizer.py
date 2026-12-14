@@ -23,8 +23,8 @@ class Result:
         return cls(json.loads(Path(path).read_text())["value"])
 
 
-def harness_score(harness_file, pattern):
-    found = re.findall(pattern + r"=([\d.]+)", Path(harness_file).read_text())
+def harness_score(harness_file):
+    found = re.findall(r"score=([\d.]+)", Path(harness_file).read_text())
     return float(found[-1]) if found else .5
 
 
@@ -33,16 +33,16 @@ class Evaluator:
     episodes between the two scores differently, and wins or loses all of them."""
     metric = "m"
 
-    def __init__(self, offset=0., pattern="score", corruption=None):
-        self.offset, self.scores, self.pattern, self.corruption = offset, [], pattern, corruption
+    def __init__(self, offset=0.):
+        self.offset, self.scores = offset, []
         self.episodes = SimpleNamespace(episodes=())
 
     def evaluate(self, harness, folder, reference=None):
-        value = harness_score(Path(harness) / "harness.py", self.pattern)
+        value = harness_score(Path(harness) / "harness.py")
         self.scores.append(value)
         if reference is not None:
             iteration = next(path for path in Path(reference).parents if (path / "harness").is_dir())
-            before = harness_score(iteration / "harness" / "harness.py", self.pattern)
+            before = harness_score(iteration / "harness" / "harness.py")
             episodes = {}
             for index in range(100):
                 revision, recorded = index < round(100 * value), index < round(100 * before)
@@ -62,8 +62,7 @@ class Coder:
         self.feedback.append(json.loads((harness.parent / "feedback.json").read_text()))
         path = harness / "harness.py"
         self.parents.append(float(re.findall(r"score=([\d.]+)", path.read_text())[-1]))
-        clean, probe = (lambda value: value if isinstance(value, tuple) else (value, None))(self.scores.pop(0))
-        path.write_text(path.read_text() + f"# score={clean}\n" + ("" if probe is None else f"# probe={probe}\n"))
+        path.write_text(path.read_text() + f"# score={self.scores.pop(0)}\n")
 
 
 class GeneralizeStageTests(unittest.TestCase):
@@ -78,26 +77,24 @@ class GeneralizeStageTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_optimizer(self, scores, *, iterations=2, generalize_iterations=0, probes=()):
+    def run_optimizer(self, scores, *, iterations=2, generalize_iterations=0):
         self.coder = Coder(scores)
         return optimizer.HarnessOptimizer(
             experiment_dir=self.root / "run", evaluator=self.evaluator,
             held_out_evaluator=self.held_out, coding_model=self.coder,
             facts="", starting_harness=self.start, iterations=iterations,
-            generalize_iterations=generalize_iterations, probe_evaluators=probes,
+            generalize_iterations=generalize_iterations,
         )
 
     def test_decision_rules(self):
         better = {"better": True, "worse": False}
         same = {"better": False, "worse": False}
         worse = {"better": False, "worse": True}
-        self.assertTrue(optimizer.decision(False, better, same)["accepted"])
-        self.assertTrue(optimizer.decision(False, same, better)["accepted"])
-        self.assertFalse(optimizer.decision(False, better, worse)["accepted"])
-        self.assertFalse(optimizer.decision(False, same, same)["accepted"])
-        self.assertTrue(optimizer.decision(True, same, same, [same, same])["accepted"])
-        self.assertFalse(optimizer.decision(True, same, same, [worse, same])["accepted"])
-        self.assertFalse(optimizer.decision(True, same, worse)["accepted"])
+        self.assertTrue(optimizer.decision(False, better)["accepted"])
+        self.assertFalse(optimizer.decision(False, same)["accepted"])
+        self.assertTrue(optimizer.decision(True, same, [same])["accepted"])
+        self.assertFalse(optimizer.decision(True, same, [worse])["accepted"])
+        self.assertFalse(optimizer.decision(True, worse)["accepted"])
 
     def test_paired_statistics(self):
         from roboarchitect import paired
@@ -111,14 +108,6 @@ class GeneralizeStageTests(unittest.TestCase):
         record = {"episodes": {"x": {"branch_step": None, "revision": [True], "reference": [True]},
                                "y": {"branch_step": 7, "revision": [True, False], "reference": [False, False, False]}}}
         self.assertEqual(paired.differences(record, "p/"), {"p/y": .5})
-
-    def test_probe_gain_is_kept_when_clean_ties(self):
-        probe = Evaluator(pattern="probe", corruption=SimpleNamespace(name="frozen-40"))
-        result = self.run_optimizer([(.90, .80), (.90, .70)], probes=[probe]).optimize()
-        self.assertEqual(result["state"]["best"], "iterations/0001")
-        decision = json.loads((self.root / "run/iterations/0001/decision.json").read_text())
-        self.assertEqual((decision["clean"]["played_differently"], decision["probes"]["better_on"]), (0, 30))
-        self.assertTrue(json.loads((self.root / "run/iterations/0002/decision.json").read_text())["probes"]["worse"])
 
     def test_generalize_drift_is_bounded_since_stage_one(self):
         result = self.run_optimizer([.95, .94, .93, .92, .91], iterations=1, generalize_iterations=4).optimize()

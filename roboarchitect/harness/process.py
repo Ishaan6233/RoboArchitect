@@ -16,7 +16,7 @@ from roboarchitect.protocol import ActionSpec, Observation, StrictSchemaError
 
 from .api import StepEvent, StepRequest, StepResult
 from .memory import HarnessMemory
-from .tools import MEMORY_CHANNEL, Corruption, ToolEndpoint, Toolbox
+from .tools import MEMORY_CHANNEL, ToolEndpoint, Toolbox
 
 
 START_TIMEOUT_S = 3600.0
@@ -160,8 +160,6 @@ class HarnessProcess:
             if capability == "vla":
                 state = expected["policy_state"]
                 self._served_proposals += 1
-                if response["ok"]:
-                    toolbox.note_served_proposal(response["result"]["values"])
         else:
             if capability == "vla" and self._restore:
                 self._restore_policy(toolbox, session_id)
@@ -325,14 +323,14 @@ class HarnessProcess:
             raise HarnessProcessError("the harness asked to execute more actions than this setup allows")
         return result
 
-    def reset(self, session_id: str, policy_reset: Mapping[str, Any], corruption: Corruption | None = None) -> None:
+    def reset(self, session_id: str, policy_reset: Mapping[str, Any]) -> None:
         if type(session_id) is not str or not session_id:
             raise StrictSchemaError("harness process: session_id must be a nonempty string")
         toolbox = self._toolbox
         if toolbox is None:
             raise HarnessProcessError("the model servers are not connected")
         self._clear_replay()
-        toolbox.reset_policy(session_id, policy_reset, corruption)
+        toolbox.reset_policy(session_id, policy_reset)
         try:
             result = self._rpc("reset", {"session_id": session_id})
         except BaseException:

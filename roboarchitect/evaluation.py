@@ -13,7 +13,6 @@ from typing import Any, Mapping
 
 from roboarchitect.episode import EpisodeRollout, HarnessProcessPool, RolloutResult
 from roboarchitect.harness import HarnessMemory
-from roboarchitect.harness.tools import CORRUPTION_MODES, Corruption
 from roboarchitect.paired import MAX_CONTINUATIONS
 from roboarchitect.inputs import Experiment, Paths, Setup
 from roboarchitect.model_servers import ModelServers
@@ -33,9 +32,6 @@ from benchmarks.metrics import compute_metric, episode_outcome
 
 MAX_ERRORED_EPISODE_FRACTION = 0.5
 REPLAY = "replay"
-# The corrupted-policy probes every training evaluation adds: each fault on the first episode of each task.
-PROBES = tuple(Corruption(mode, onset, 40) for mode in CORRUPTION_MODES for onset in (40, 140))
-PROBE_EPISODES_PER_TASK = 1
 CONTINUATIONS = "continuations"
 PAIRED = "paired.json"
 
@@ -124,23 +120,13 @@ class Evaluator:
         servers: ModelServers,
         paths: Paths,
         episodes_per_gpu: int,
-        corruption: Corruption | None = None,
-        per_task: int | None = None,
         replayable: bool = True,
     ) -> None:
-        """`corruption` puts a fixed fault into every policy proposal; `per_task` keeps the first episodes of each
-        task only; `replayable` records each episode so that a revision can replay it."""
+        """`replayable` records each episode so that a revision can replay it."""
         if episodes_per_gpu < 1:
             raise StrictSchemaError("episodes_per_gpu must be at least 1")
         self.setups = dict(experiment.setups)
         self.episodes = experiment.split[episodes]
-        if per_task is not None:
-            kept: dict[str, list[EpisodeKey]] = {}
-            for key in self.episodes.episodes:
-                if len(kept.setdefault(key.task_id, [])) < per_task:
-                    kept[key.task_id].append(key)
-            self.episodes = type(self.episodes)(self.episodes.name, tuple(key for keys in kept.values() for key in keys))
-        self.corruption = corruption
         self.replayable = replayable
         self.metric = experiment.metric
         self.scenes = experiment.scenes
@@ -224,7 +210,6 @@ class Evaluator:
                 harness_pool=harness_pool,
                 memory=memory,
                 pool_tag=self.spec_tags[suite],
-                corruption=self.corruption,
             )
             for suite, setup in self.setups.items()
         }

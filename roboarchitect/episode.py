@@ -17,7 +17,6 @@ from typing import Any, Mapping
 import numpy as np
 
 from roboarchitect.harness import HarnessMemory, HarnessProcess, HarnessProcessConfig, StepEvent, ToolEndpoint
-from roboarchitect.harness.tools import Corruption
 from roboarchitect.inputs import CODE_ROOT, Paths, Setup
 from roboarchitect.messages import decode_message, encode_message, read_frame, write_frame
 from roboarchitect.model_servers import child_environment
@@ -487,9 +486,7 @@ class EpisodeRollout:
         harness_pool: HarnessProcessPool,
         memory: HarnessMemory,
         pool_tag: str,
-        corruption: Corruption | None = None,
     ) -> None:
-        self.corruption = corruption
         self.setup = setup
         self.harness_path = Path(harness_dir).resolve() / "harness.py"
         self.tool_endpoints = dict(tool_endpoints)
@@ -555,7 +552,7 @@ class EpisodeRollout:
                 "adapter": self.setup.policy.adapter,
                 "task": key.task_id.removeprefix(f"{self.setup.environment.suite}::"),
             }
-            harness.reset(session_id, policy_reset, self.corruption)
+            harness.reset(session_id, policy_reset)
             if recording is not None:
                 harness.replay()
             for _ in range(key.horizon):
