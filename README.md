@@ -176,6 +176,10 @@ python -m roboarchitect evaluate \
 
 This evaluates one harness, given with `--harness`, on the held-out episodes, or on the training episodes with `--episodes training`.
 
+### Evaluate policies on LIBERO-Pro and LIBERO-Plus
+
+See [the reusable evaluation pipeline](docs/libero_evaluation.md) for the matched case manifests, four policy setups, and Pro → Plus chain.
+
 ### Run a whole experiment with one command
 
 ```bash

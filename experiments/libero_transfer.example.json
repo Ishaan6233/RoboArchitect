@@ -1,0 +1,26 @@
+{
+  "pro_protocol": "experiments/libero_pro/compact_standard5.json",
+  "plus_cases": "experiments/libero_plus/compact700.json",
+  "methods": {
+    "pi05": {
+      "harness": "roboarchitect/starting_harness.py",
+      "pro_setup": "setups/libero_pro_10_swap/pi05.json",
+      "plus_setup": "setups/libero_plus_10/pi05.json"
+    },
+    "evolved_harness": {
+      "harness": "results/evolved_harness/harness.py",
+      "pro_setup": "setups/libero_pro_10_swap/pi05.json",
+      "plus_setup": "setups/libero_plus_10/pi05.json"
+    },
+    "fastwam": {
+      "harness": "roboarchitect/starting_harness.py",
+      "pro_setup": "setups/libero_pro_10_swap/fastwam.json",
+      "plus_setup": "setups/libero_plus_10/fastwam.json"
+    },
+    "sana_robot_ar": {
+      "harness": "roboarchitect/starting_harness.py",
+      "pro_setup": "setups/libero_pro_10_swap/sana_robot_ar.json",
+      "plus_setup": "setups/libero_plus_10/sana_robot_ar.json"
+    }
+  }
+}

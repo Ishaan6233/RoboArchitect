@@ -1,0 +1,23 @@
+{
+  "suites": {
+    "spatial": 220,
+    "object": 280,
+    "goal": 300,
+    "10": 520
+  },
+  "perturbations": [
+    "object",
+    "lan",
+    "swap",
+    "task"
+  ],
+  "initial_states": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "environment_seed": 7,
+  "policy_seed": 7
+}
