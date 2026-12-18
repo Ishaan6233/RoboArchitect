@@ -11,6 +11,8 @@ from roboarchitect.messages import ModelServer, ServerIdentity, serialize_method
 SERVERS = {
     "xvla": "policies.xvla:XVLA",
     "pi05": "policies.pi05:Pi05",
+    "fastwam": "policies.fastwam:FastWAM",
+    "sana_robot_ar": "policies.sana_robot_ar:SanaRobotAR",
     "smolvla": "policies.smolvla:SmolVLA",
     "rlinf_pi05": "policies.rlinf_pi05:RLinfPi05",
     "molmoact2": "policies.molmoact2:MolmoAct2",

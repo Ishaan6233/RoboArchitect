@@ -21,6 +21,15 @@ _PERTURBATION = re.compile(r"[a-z]+[a-z0-9_]*")
 STATE_INDEX = 0
 
 
+def task_instruction(variant: str, language: str) -> str:
+    """Remove filename metadata while retaining LIBERO-Plus language perturbations."""
+    if "_language_" in variant:
+        return language
+    tag = re.search(r"_(?:(?:view|initstate|table|tb|light|noise|add)_[-+]?\d|(?:moved_)?level_?\d)", variant)
+    suffix = variant[tag.start():].replace("_", " ") if tag else ""
+    return language[:-len(suffix)].rstrip() if suffix and language.endswith(suffix) else language
+
+
 def upstream_suite(value: str) -> str:
     match = _SUITE.fullmatch(value)
     if match is None:
@@ -85,8 +94,9 @@ class LiberoPlusSimulator(LiberoProSimulator):
             camera_widths=256,
             camera_depths=self._wants_depth,
             render_gpu_device_id=egl_device,
+            horizon=self._episode.horizon + self.SETTLE_STEPS,
         )
-        self._instruction = " ".join(str(self._env.language_instruction).split())
+        self._instruction = " ".join(task_instruction(task.name, task.language).split())
         if not self._instruction:
             raise StrictSchemaError("LIBERO-Plus instruction is empty")
         self._env.seed(self._episode.environment_seed)

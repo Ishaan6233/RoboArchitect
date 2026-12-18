@@ -109,6 +109,8 @@ class LiberoProSimulator:
             camera_widths=256,
             camera_depths=self._wants_depth,
             render_gpu_device_id=egl_device,
+            # Native timesteps include settling; the declared horizon counts policy actions.
+            horizon=self._episode.horizon + self.SETTLE_STEPS,
         )
         self._env.seed(self._episode.environment_seed)
         self._env.reset()
@@ -170,6 +172,15 @@ class LiberoProSimulator:
             "eef_pose": np.ascontiguousarray(self._eef_pose(raw), dtype=np.float32),
             "gripper_position": np.asarray(raw["robot0_gripper_qpos"], dtype=np.float32),
         }
+        if any(spec.name == "joint_position" for spec in self._setup.environment.robot_state):
+            state_values["joint_position"] = np.asarray(raw["robot0_joint_pos"], dtype=np.float32)
+        if any(spec.name == "base_pose" for spec in self._setup.environment.robot_state):
+            robot = self._env.env.robots[0]
+            body = self._env.sim.model.body_name2id(robot.robot_model.naming_prefix + "link0")
+            state_values["base_pose"] = np.concatenate((
+                self._env.sim.data.body_xpos[body],
+                matrix_to_quaternion_xyzw(self._env.sim.data.body_xmat[body].reshape(3, 3)),
+            )).astype(np.float32)
         vectors = []
         for spec in self._setup.environment.robot_state:
             if spec.name not in state_values:

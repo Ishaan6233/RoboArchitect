@@ -29,7 +29,7 @@ POLICY_CALL_TIMEOUT_S = 600.0
 GRASP_GRIPPER = "franka"
 POLICY_CAPABILITY = "vla"
 SERVED_CAPABILITIES = TOOL_CAPABILITIES + (POLICY_CAPABILITY,)
-POLICY_REPOSITORIES = {"xvla": "xvla", "rlinf_pi05": "rlinf"}
+POLICY_REPOSITORIES = {"xvla": "xvla", "rlinf_pi05": "rlinf", "fastwam": "rlinf", "sana_robot_ar": "sana"}
 PARENT_ONLY_VARIABLES = {
     "CONDA_DEFAULT_ENV",
     "CONDA_EXE",

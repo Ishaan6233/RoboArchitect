@@ -1,0 +1,29 @@
+{
+  "checkpoint": "checkpoints/sana_robot_ar/sana_robot_ar_libero.pth",
+  "chunk_size": 32,
+  "dataset": "checkpoints/sana_robot_ar",
+  "n_action_steps": 8,
+  "normalization": "checkpoints/sana_robot_ar/normalization.json",
+  "optimized": false,
+  "policy": {
+    "actions_per_chunk": 32,
+    "sliding_window_chunks": 1,
+    "spatial_layout": "2x2"
+  },
+  "policy_type": "ar",
+  "steps": 10,
+  "text_encoder": "checkpoints/gemma-2-2b-it",
+  "vae": "checkpoints/LTX-2.3-Diffusers",
+  "video_cfg_scale": 3.0,
+  "video_frame_stride": 4,
+  "view_sizes": [
+    [
+      256,
+      256
+    ],
+    [
+      256,
+      256
+    ]
+  ]
+}
