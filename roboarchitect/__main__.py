@@ -141,6 +141,13 @@ def command_experiment(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_libero_transfer(args: argparse.Namespace) -> int:
+    from roboarchitect.libero_transfer import run
+
+    run(args)
+    return 0
+
+
 def command_videos(args: argparse.Namespace) -> int:
     from roboarchitect.videos import render_wins
 
@@ -167,6 +174,13 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--episodes-per-gpu", type=_positive, default=4, help="the number of episodes that run at the same time on each GPU")
         command.add_argument("--paths", type=Path, default=CODE_ROOT / "paths.json", help="the paths file, paths.json in the repository by default")
         command.add_argument("--out", type=Path, required=True, help="the folder to write the experiment to")
+    transfer = commands.add_parser("libero-transfer", help="evaluate declared methods on LIBERO-Pro, then LIBERO-Plus")
+    transfer.add_argument("--config", type=Path, required=True)
+    transfer.add_argument("--out", type=Path, required=True)
+    transfer.add_argument("--paths", type=Path, default=CODE_ROOT / "paths.json")
+    transfer.add_argument("--gpu", type=_non_negative, default=0)
+    transfer.add_argument("--stage", default="all", help="prepare, preflight, pro:METHOD, plus:METHOD, report, or all")
+    transfer.set_defaults(handler=command_libero_transfer)
     evolve.set_defaults(handler=command_evolve)
     evaluate.set_defaults(handler=command_evaluate)
     experiment = commands.add_parser("experiment", help="evolve, evaluate each harness on each test, and render videos, from a config in experiments/")

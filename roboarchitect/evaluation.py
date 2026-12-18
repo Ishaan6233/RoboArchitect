@@ -51,6 +51,16 @@ def write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
+def summary_files(files: Mapping[str, bytes]) -> dict[str, bytes]:
+    header = json.loads(files["trace.jsonl"].split(b"\n", 1)[0])
+    header.update(recording_mode="summary_only", omitted_artifacts=["step records", "camera media"])
+    for camera in header.get("cameras", {}).values():
+        camera["pictures"] = []
+    kept = {name: payload for name, payload in files.items() if name == "benchmark_metrics.json"}
+    kept["trace.jsonl"] = canonical_json_bytes(header) + b"\n"
+    return kept
+
+
 def _action_spec_tags(setups: Mapping[str, Setup]) -> dict[str, str]:
     specs: list[Any] = []
     for suite in setups:
@@ -121,13 +131,17 @@ class Evaluator:
         paths: Paths,
         episodes_per_gpu: int,
         replayable: bool = True,
+        summary_only: bool = False,
     ) -> None:
         """`replayable` records each episode so that a revision can replay it."""
         if episodes_per_gpu < 1:
             raise StrictSchemaError("episodes_per_gpu must be at least 1")
+        if replayable and summary_only:
+            raise StrictSchemaError("summary-only evaluations cannot record replays")
         self.setups = dict(experiment.setups)
         self.episodes = experiment.split[episodes]
         self.replayable = replayable
+        self.summary_only = summary_only
         self.metric = experiment.metric
         self.scenes = experiment.scenes
         self.servers = servers
@@ -157,6 +171,7 @@ class Evaluator:
         os.rename(folder, target)
 
     def _record(self, output: Path, staging: Path, key: EpisodeKey, result: RolloutResult, started_ns: int) -> None:
+        files = summary_files(result.files) if self.summary_only else result.files
         manifest = EpisodeManifest(
             key=key,
             state="complete",
@@ -164,12 +179,12 @@ class Evaluator:
             steps=result.steps,
             started_ns=started_ns,
             finished_ns=time.time_ns(),
-            files=tuple(EpisodeFile(name, len(payload)) for name, payload in sorted(result.files.items())),
+            files=tuple(EpisodeFile(name, len(payload)) for name, payload in sorted(files.items())),
             error=None,
         )
         folder = staging / key.folder_name()
         folder.mkdir(parents=True, exist_ok=False)
-        for name, payload in sorted(result.files.items()):
+        for name, payload in sorted(files.items()):
             (folder / name).write_bytes(payload)
         (folder / "episode.json").write_bytes(canonical_json_bytes(manifest.to_mapping()))
         os.rename(folder, output / "episodes" / key.folder_name())
